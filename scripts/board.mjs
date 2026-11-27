@@ -8,10 +8,17 @@ import { execFile } from "node:child_process";
 
 const project = process.argv[2];
 if (!project) { console.error("usage: node scripts/board.mjs <project>"); process.exit(1); }
-const cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".sharedthink", "config.json"), "utf8"));
+const home = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthink");
+const cfg = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8"));
 const url = (process.env.SHAREDTHINK_URL || cfg.url || "").replace(/\/+$/, "");
+let parsed;
+try { parsed = new URL(url); } catch {}
+if (!parsed || (parsed.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname))) {
+  console.error(`server URL must start with https:// (${url || "not set"})`);
+  process.exit(1);
+}
 // The saved login for this server only (older configs kept one login at the top level).
-const token = cfg.servers?.[url]?.token || (cfg.token && cfg.url?.replace(/\/+$/, "") === url ? cfg.token : null);
+const token = process.env.SHAREDTHINK_TOKEN || cfg.servers?.[url]?.token || (cfg.token && cfg.url?.replace(/\/+$/, "") === url ? cfg.token : null);
 if (!token) { console.error(`not logged in to ${url || "any server"}: run 'sharedthink login --url <server>'`); process.exit(1); }
 const api = async (op, body) => {
   const r = await fetch(`${url}/api/${op}`, {
@@ -50,7 +57,7 @@ for (const b of boards) {
     const kind = b.done.includes(col) ? (col === b.done[0] ? "ok" : "no") : col === b.columns[0] ? "" : "mid";
     cols += `<div class="col ${kind}"><h3>${esc(col)} <span>${full.length}</span></h3>${items || '<p class="empty">empty</p>'}</div>`;
   }
-  html += `<section><div class="bh"><h2>${esc(b.name)}</h2>${b.gated ? '<span class="tag">owner approves</span>' : ""}${b.routed ? '<span class="tag">routed questions</span>' : ""}</div><p class="about">${esc(b.about)}</p><div class="cols">${cols}</div></section>`;
+  html += `<section><div class="bh"><h2>${esc(b.name)}</h2></div><p class="about">${esc(b.about)}</p><div class="cols">${cols}</div></section>`;
 }
 
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

@@ -7,6 +7,7 @@ export default defineSchema({
     name: v.string(),
     email: v.optional(v.string()),
     googleSub: v.optional(v.string()), // the Google account behind this user, set at first login (an email can change hands)
+    disabled: v.optional(v.boolean()), // set by admin:revokeUser so the user cannot log back in
     createdAt: v.number(),
   })
     .index("by_name", ["name"])
@@ -50,7 +51,7 @@ export default defineSchema({
   members: defineTable({
     projectId: v.id("projects"),
     userId: v.id("users"),
-    role: v.union(v.literal("owner"), v.literal("member")),
+    role: v.union(v.literal("owner"), v.literal("maintainer"), v.literal("member")),
   })
     .index("by_project_user", ["projectId", "userId"])
     .index("by_user", ["userId"]),
@@ -75,6 +76,7 @@ export default defineSchema({
   invites: defineTable({
     projectId: v.id("projects"),
     email: v.string(),
+    role: v.optional(v.union(v.literal("maintainer"), v.literal("member"))),
     createdBy: v.id("users"),
     createdAt: v.number(),
   }).index("by_email", ["email"]),

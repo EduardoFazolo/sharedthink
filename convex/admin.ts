@@ -46,3 +46,66 @@ export const setProjectText = internalMutation({
     return { project: a.project };
   },
 });
+
+// Offboard a user from the server: disable their account, revoke all tokens & in-flight logins, and remove memberships/machines/readers/invites.
+// If they own any project, pass transferTo (another existing user's email) so projects are never orphaned.
+export const revokeUser = internalMutation({
+  args: { email: v.string(), transferTo: v.optional(v.string()) },
+  handler: async (ctx, a) => {
+    const email = a.email.trim().toLowerCase();
+    const u = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique();
+    let tokens = 0;
+    let memberships = 0;
+    let logins = 0;
+    let transferred = 0;
+    if (u) {
+      const mems = await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", u._id)).collect();
+      const owned = mems.filter((m) => m.role === "owner");
+      let nextOwner: typeof u | null = null;
+      if (owned.length) {
+        if (!a.transferTo) {
+          const slugs = (await Promise.all(owned.map((m) => ctx.db.get(m.projectId)))).flatMap((p) => (p ? [p.slug] : []));
+          throw new Error(`${email} owns project(s): ${slugs.join(", ")}. Pass transferTo: "<other user's email>" to transfer ownership first.`);
+        }
+        const toEmail = a.transferTo.trim().toLowerCase();
+        nextOwner = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", toEmail)).unique();
+        if (!nextOwner || nextOwner._id === u._id || nextOwner.disabled)
+          throw new Error(`transferTo '${toEmail}' must be another active user`);
+      }
+      await ctx.db.patch(u._id, { disabled: true });
+      for (const t of await ctx.db.query("tokens").withIndex("by_user", (q) => q.eq("userId", u._id)).collect()) {
+        await ctx.db.delete(t._id);
+        tokens++;
+      }
+      for (const l of await ctx.db.query("logins").collect()) {
+        if (l.userId === u._id || l.email === email) {
+          await ctx.db.delete(l._id);
+          logins++;
+        }
+      }
+      for (const m of mems) {
+        if (m.role === "owner" && nextOwner) {
+          const existingNext = await ctx.db
+            .query("members")
+            .withIndex("by_project_user", (q) => q.eq("projectId", m.projectId).eq("userId", nextOwner!._id))
+            .unique();
+          if (existingNext) await ctx.db.patch(existingNext._id, { role: "owner" });
+          else await ctx.db.insert("members", { projectId: m.projectId, userId: nextOwner._id, role: "owner" });
+          transferred++;
+        }
+        for (const s of await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", m.projectId)).collect())
+          if (s.readers.includes(u._id)) await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== u._id) });
+        for (const mc of await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", m.projectId)).collect())
+          if (mc.userId === u._id) await ctx.db.delete(mc._id);
+        await ctx.db.delete(m._id);
+        memberships++;
+      }
+    }
+    let invites = 0;
+    for (const inv of await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect()) {
+      await ctx.db.delete(inv._id);
+      invites++;
+    }
+    return { email, found: !!u, tokens, logins, memberships, transferred, invites };
+  },
+});

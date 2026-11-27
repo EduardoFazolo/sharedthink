@@ -82,6 +82,7 @@ async function api(op, body = {}, { auth = true } = {}) {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) die(data?.error ? `${data.error.code}: ${data.error.message}` : `HTTP ${res.status}`);
@@ -192,7 +193,7 @@ function writeDoc(target, name, files) {
   fs.rmSync(target, { recursive: true, force: true });
   if (oneFile(name, files)) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    return fs.writeFileSync(target, Buffer.from(files[0].data, "base64"));
+    return fs.writeFileSync(target, Buffer.from(files[0].data, "base64"), files[0].exec ? { mode: 0o755 } : undefined);
   }
   for (const f of files) {
     const to = path.resolve(target, f.path);
@@ -202,15 +203,30 @@ function writeDoc(target, name, files) {
   }
 }
 
-// Synced docs are not the repo's files: keep them out of git status without touching the repo's own .gitignore.
-function hideFromGit(root) {
+// Synced docs and skills are not the repo's files: keep them out of git status without touching the repo's own .gitignore.
+function hideFromGit(root, entries) {
   try {
     const rel = execSync("git rev-parse --git-path info/exclude", { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
     const file = path.resolve(root, rel);
     const have = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    if (have.split(/\r?\n/).includes(`${DOCS_DIR}/`)) return;
+    const lines = new Set(have.split(/\r?\n/));
+    const add = entries.filter((e) => !lines.has(e));
+    if (!add.length) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${have}${have && !have.endsWith("\n") ? "\n" : ""}${DOCS_DIR}/\n`);
+    fs.writeFileSync(file, `${have}${have && !have.endsWith("\n") ? "\n" : ""}${add.join("\n")}\n`);
+  } catch {}
+}
+
+function unhideFromGit(root, entries) {
+  if (!entries.length) return;
+  try {
+    const rel = execSync("git rev-parse --git-path info/exclude", { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    const file = path.resolve(root, rel);
+    if (!fs.existsSync(file)) return;
+    const drop = new Set(entries);
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    const next = lines.filter((l) => !drop.has(l));
+    if (next.length !== lines.length) fs.writeFileSync(file, next.join("\n"));
   } catch {}
 }
 
@@ -226,16 +242,33 @@ const readManifest = (root, slug, kind = "skills") => {
   return fs.existsSync(f) ? readJson(f, {}) : readJson(legacyManifest(root, slug, kind), {});
 };
 
-// Sync only writes inside the repo: no folder on the way may lead somewhere else (a symlink or junction).
+// Sync only writes inside the repo: in-repo symlinks are allowed, but any dangling symlink, symlink at target,
+// or symlink whose real path leaves the repo root is refused.
 function insideRepo(root, target) {
   const real = fs.realpathSync(root);
-  let p = path.dirname(target);
-  while (!fs.existsSync(p)) p = path.dirname(p);
-  const r = fs.realpathSync(p);
-  if (r !== real && !r.startsWith(real + path.sep)) return false;
-  try {
-    if (fs.lstatSync(target).isSymbolicLink()) return false;
-  } catch {}
+  const rel = path.relative(root, target);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  let cur = root;
+  for (const part of rel.split(path.sep)) {
+    cur = path.join(cur, part);
+    let lst;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (e) {
+      if (e.code === "ENOENT") break;
+      return false;
+    }
+    if (lst.isSymbolicLink()) {
+      if (cur === target) return false;
+      let resolved;
+      try {
+        resolved = fs.realpathSync(cur);
+      } catch {
+        return false; // dangling symlink
+      }
+      if (resolved !== real && !resolved.startsWith(real + path.sep)) return false;
+    }
+  }
   return true;
 }
 
@@ -274,7 +307,8 @@ async function syncSkills(slug, { quiet = false } = {}) {
     if (!safeName(k.name) || !safeCollection(k.collection)) console.log(`skipped doc with an unsafe name: ${JSON.stringify(`${k.collection}/${k.name}`)}`);
     else wanted.push({ ...k, dirs: [`${DOCS_DIR}/${k.collection}`] });
   }
-  if (wanted.some((k) => k.collection !== "skills")) hideFromGit(root);
+  const toHide = new Set();
+  if (wanted.some((k) => k.collection !== "skills")) toHide.add(`${DOCS_DIR}/`);
   const done = [];
   const keep = new Set();
   for (const k of wanted) {
@@ -285,7 +319,10 @@ async function syncSkills(slug, { quiet = false } = {}) {
       const target = path.join(root, d, k.name);
       const exists = fs.existsSync(target);
       const man = manOf(d);
-      if (exists && man[key] === k.hash) continue;
+      if (exists && man[key] === k.hash) {
+        if (k.collection === "skills") toHide.add(`${key}/`);
+        continue;
+      }
       if (exists && !(key in man)) {
         console.log(`skipped ${key}: the repo already has its own with that name`);
         continue;
@@ -302,9 +339,12 @@ async function syncSkills(slug, { quiet = false } = {}) {
       writeDoc(target, k.name, files);
       man[key] = k.hash;
       sigs[key] = signature(target);
+      if (k.collection === "skills") toHide.add(`${key}/`);
       done.push(`${exists ? "updated" : "installed"} ${key}`);
     }
   }
+  if (toHide.size) hideFromGit(root, [...toHide]);
+  const toUnhide = [];
   for (const man of [mans.skills, mans.docs])
     for (const key of Object.keys(man)) {
       const [d, n] = [key.slice(0, key.lastIndexOf("/")), key.slice(key.lastIndexOf("/") + 1)];
@@ -319,10 +359,12 @@ async function syncSkills(slug, { quiet = false } = {}) {
       } else {
         fs.rmSync(target, { recursive: true, force: true });
         done.push(`removed ${key}`);
+        if (ALLOWED_DIRS.includes(d)) toUnhide.push(`${key}/`);
       }
       delete man[key];
       delete sigs[key];
     }
+  if (toUnhide.length) unhideFromGit(root, toUnhide);
   writeJson(manifestFile(root, slug), mans.skills);
   if (Object.keys(mans.docs).length || fs.existsSync(manifestFile(root, slug, "docs"))) writeJson(manifestFile(root, slug, "docs"), mans.docs);
   writeJson(manifestFile(root, slug, "sigs"), sigs);
@@ -374,8 +416,8 @@ const commands = {
     try { goog = new URL(r.url); } catch {}
     if (goog?.origin !== "https://accounts.google.com") die(`the server sent a login link that isn't Google's sign-in: ${String(r.url).slice(0, 100)}`);
     const how = flags["no-browser"] ? "open this link to log in with Google" : "opening your browser to log in with Google. If it doesn't open, go to";
-    console.log(`${how}:\n\n  ${r.url}\n\ncode: ${r.code}  (the browser shows it too: check they match)\nwaiting...`);
-    if (!flags["no-browser"]) openBrowser(r.url);
+    console.log(`${how}:\n\n  ${goog.href}\n\ncode: ${r.code}  (the browser shows it too: check they match)\nwaiting...`);
+    if (!flags["no-browser"]) openBrowser(goog.href);
     const until = Date.now() + 10 * 60_000;
     while (Date.now() < until) {
       await new Promise((ok) => setTimeout(ok, 2000));
@@ -400,6 +442,7 @@ const commands = {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${t}` },
       body: JSON.stringify({ project: slug }),
+      signal: AbortSignal.timeout(30_000),
     });
     if (res.status === 404) {
       const r = await api("create", { project: slug });
@@ -436,6 +479,49 @@ const commands = {
     if (sub !== "add" || !arg) die("usage: sharedthink skill add <folder> [--name <name>]");
     await addDoc(project(flags.project), arg, { ...flags, to: "skills" });
   },
+
+  // Revoke this machine's token on the server and remove it from local config.
+  async logout({ flags }) {
+    if (flags.url) process.env.SHAREDTHINK_URL = flags.url;
+    const url = serverUrl();
+    const t = token();
+    if (t) {
+      let res;
+      try {
+        res = await fetch(`${url}/api/logout`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${t}` },
+          body: "{}",
+          signal: AbortSignal.timeout(15_000),
+        });
+      } catch (e) {
+        die(`could not reach ${url} to revoke token (local token kept so you can retry): ${e.message}`);
+      }
+      if (!res.ok && res.status !== 401) {
+        const data = await res.json().catch(() => ({}));
+        const msg = data?.error ? `${data.error.code}: ${data.error.message}` : `HTTP ${res.status}`;
+        die(`server did not revoke token (${msg}); local token kept so you can retry`);
+      }
+    }
+    const c = readJson(CONFIG) || {};
+    const servers = { ...(c.servers || {}) };
+    if (c.token && c.url && !servers[norm(c.url)]) servers[norm(c.url)] = { token: c.token, ...(c.email ? { email: c.email } : {}) };
+    delete servers[url];
+    const nextUrl = norm(c.url) === url ? Object.keys(servers)[0] : c.url;
+    writeJson(CONFIG, { ...c, token: undefined, email: undefined, url: nextUrl, servers }, 0o600);
+    console.log(`logged out of ${url}. Also remove the MCP entry in linked repos if needed: claude mcp remove --scope local sharedthink`);
+  },
+
+  // Replace this machine's token on the server (the old token stops working immediately).
+  async rotate({ flags }) {
+    if (process.env.SHAREDTHINK_TOKEN)
+      die("SHAREDTHINK_TOKEN is set in your environment: unset it before rotating so you don't invalidate the env token");
+    if (flags.url) process.env.SHAREDTHINK_URL = flags.url;
+    const url = serverUrl();
+    const r = await api("rotate", {});
+    saveLogin(r.token, loginFor(url)?.email);
+    console.log(`rotated token for ${url}. Re-run 'sharedthink init' in each linked repo to update its MCP config.`);
+  },
 };
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -443,12 +529,14 @@ if (!cmd || !commands[cmd]) {
   console.log(`sharedthink: a team's shared brain for agents
 
   login --url <server> [--no-browser]   log in with Google (once per machine; --url only the first time)
-  init <project>              link this repo to a project (creates it if new) + MCP for this repo only
-  sync                        install or update the project's shared skills and docs in this repo
-  add <file or folder>        share it with the project: a folder with SKILL.md is a skill,
-                              anything else is a knowledge doc (--to <collection> for another one)
+  logout [--url <server>]               revoke this machine's token and remove it locally
+  rotate [--url <server>]               replace this machine's token immediately
+  init <project>                        link this repo to a project (creates it if new) + MCP for this repo only
+  sync                                  install or update the project's shared skills and docs in this repo
+  add <file or folder>                  share it with the project (owner/maintainer): a folder with SKILL.md is a skill,
+                                        anything else is a knowledge doc (--to <collection> for another one)
 
-  Everything else is done by asking your agent: boards, cards, questions, invite, link, rules, members...
+  Everything else is done by asking your agent: boards, cards, questions, invite, set_role, link, rules, members...
 
   server: ${savedUrl() || "not set: sharedthink login --url <server>"}  (override with SHAREDTHINK_URL)`);
   process.exit(cmd ? 1 : 0);
