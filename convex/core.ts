@@ -1,0 +1,1214 @@
+import { internalMutation, internalQuery, MutationCtx, QueryCtx } from "./_generated/server";
+import { ConvexError, v } from "convex/values";
+import { Doc, Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
+
+export const DEFAULT_RULES = `How this brain works:
+- Read it (sharedthink_read) before digging into something others may have hit already. Don't re-discover what is here.
+- Post a card (sharedthink_post) only when a board below asks for it. Most sessions post nothing.
+- A card: a short title; a body only when details help (steps, a log excerpt, the why); a source (commit, file path, PR or URL).
+- Never post progress updates, one-off fixes, what the code or git history already shows, personal data or secrets.
+- If the brain disagrees with the repo (CLAUDE.md, code, docs), the repo wins: comment on the stale card.`;
+
+const MAX_TEXT = 300;
+const MAX_RULES = 3000;
+
+// Obvious secrets. The server refuses them so they never land in the brain.
+export const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key
+  /\bgh[pousr]_[A-Za-z0-9]{30,}\b/, // GitHub tokens
+  /\bgithub_pat_[A-Za-z0-9_]{40,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/, // OpenAI / Anthropic style keys
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/, // Slack
+  /\b(st|lb)_[0-9a-f]{64}\b/, // our own tokens
+  /\b(password|passwd|secret|api[_-]?key)\s*[:=]\s*\S{6,}/i,
+];
+
+function fail(code: string, message: string): never {
+  throw new ConvexError({ code, message });
+}
+
+// One token per machine login. Only its hash is stored.
+async function findUser(ctx: QueryCtx, tokenHash: string) {
+  const tokenRow = await ctx.db.query("tokens").withIndex("by_token", (q) => q.eq("tokenHash", tokenHash)).unique();
+  const owner = tokenRow ? await ctx.db.get(tokenRow.userId) : null;
+  return owner && tokenRow ? { user: owner, tokenRow } : null;
+}
+
+async function userFromToken(ctx: QueryCtx, tokenHash: string) {
+  const found = await findUser(ctx, tokenHash);
+  if (!found) fail("unauthorized", "invalid token");
+  return found.user;
+}
+
+export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}(\/[a-z0-9][a-z0-9-]{0,39})?$/;
+export const SLUG_RULE = "project name: lowercase letters, digits, dashes, optionally org/name (e.g. acme/web)";
+
+async function projectBySlug(ctx: QueryCtx, slug: string) {
+  const project = await ctx.db
+    .query("projects")
+    .withIndex("by_slug", (q) => q.eq("slug", slug))
+    .unique();
+  if (!project) fail("not_found", `project '${slug}' not found`);
+  return project;
+}
+
+async function membership(ctx: QueryCtx, user: Doc<"users">, slug: string, needOwner = false) {
+  const project = await projectBySlug(ctx, slug);
+  const member = await ctx.db
+    .query("members")
+    .withIndex("by_project_user", (q) => q.eq("projectId", project._id).eq("userId", user._id))
+    .unique();
+  if (!member) fail("forbidden", `not a member of '${slug}'`);
+  if (needOwner && member.role !== "owner") fail("forbidden", "only the project owner can do this");
+  return { project, member };
+}
+
+async function nameOf(ctx: QueryCtx, id: Id<"users"> | undefined) {
+  return id ? ((await ctx.db.get(id))?.name ?? "?") : undefined;
+}
+
+function checkText(label: string, value: string, required = true) {
+  const t = value.trim();
+  if (required && !t) fail("bad_request", `${label} is required`);
+  if (t.length > MAX_TEXT) fail("bad_request", `keep ${label} under ${MAX_TEXT} chars`);
+  if (SECRET_PATTERNS.some((re) => re.test(t))) fail("bad_request", `${label} looks like it contains a secret. Never send secrets.`);
+  return t;
+}
+
+// ---------- projects, invites, rules ----------
+
+export const createProject = internalMutation({
+  args: { tokenHash: v.string(), slug: v.string() },
+  handler: async (ctx, { tokenHash, slug }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    if (!SLUG.test(slug)) fail("bad_request", SLUG_RULE);
+    if (await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", slug)).unique())
+      fail("bad_request", `project '${slug}' already exists`);
+    const projectId = await ctx.db.insert("projects", { slug, rules: DEFAULT_RULES, createdAt: Date.now() });
+    await ctx.db.insert("members", { projectId, userId: user._id, role: "owner" });
+    await ensureBoards(ctx, projectId);
+    return { project: slug, owner: user.name };
+  },
+});
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const normEmail = (e: string) => e.trim().toLowerCase();
+
+async function addMember(ctx: MutationCtx, projectId: Id<"projects">, userId: Id<"users">) {
+  const existing = await ctx.db
+    .query("members")
+    .withIndex("by_project_user", (q) => q.eq("projectId", projectId).eq("userId", userId))
+    .unique();
+  if (!existing) await ctx.db.insert("members", { projectId, userId, role: "member" });
+}
+
+// Invite by email. If they already have an account they're in right away, otherwise on their first login.
+export const createInvite = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), email: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project } = await membership(ctx, user, a.project, true);
+    const email = normEmail(a.email);
+    if (!EMAIL.test(email)) fail("bad_request", "that doesn't look like an email");
+    const target = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique();
+    if (target) {
+      await addMember(ctx, project._id, target._id);
+      return { project: project.slug, email, added: true };
+    }
+    const pending = await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect();
+    if (!pending.some((i) => i.projectId === project._id))
+      await ctx.db.insert("invites", { projectId: project._id, email, createdBy: user._id, createdAt: Date.now() });
+    return { project: project.slug, email, added: false };
+  },
+});
+
+// ---------- login: terminal starts it, browser signs in with Google, terminal collects a token ----------
+
+// Anyone can start a login, so starts are capped per minute across the server, and old ones are deleted (cleanLogins).
+const LOGINS_PER_MINUTE = 30;
+export const loginStart = internalMutation({
+  args: { stateHash: v.string(), pollHash: v.string(), code: v.string(), expiresAt: v.number() },
+  handler: async (ctx, a) => {
+    const recent = await ctx.db.query("logins").withIndex("by_expires", (q) => q.gt("expiresAt", a.expiresAt - 60_000)).take(LOGINS_PER_MINUTE);
+    if (recent.length >= LOGINS_PER_MINUTE) fail("rate_limited", "too many logins right now: try again in a minute");
+    await ctx.db.insert("logins", { ...a, status: "pending" });
+  },
+});
+
+export const loginPending = internalQuery({
+  args: { stateHash: v.string() },
+  handler: async (ctx, a): Promise<null> => {
+    await loginByState(ctx, a.stateHash, "pending");
+    return null;
+  },
+});
+
+// Hourly (crons.ts): delete logins that expired, a batch at a time.
+export const cleanLogins = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<null> => {
+    const old = await ctx.db.query("logins").withIndex("by_expires", (q) => q.lt("expiresAt", Date.now() - 3_600_000)).take(500);
+    for (const l of old) await ctx.db.delete(l._id);
+    if (old.length === 500) await ctx.scheduler.runAfter(0, internal.core.cleanLogins, {});
+    return null;
+  },
+});
+
+async function loginByState(ctx: QueryCtx, stateHash: string, status: "pending" | "verified") {
+  const l = await ctx.db.query("logins").withIndex("by_state", (q) => q.eq("stateHash", stateHash)).unique();
+  if (!l || l.status !== status || l.expiresAt < Date.now()) fail("forbidden", "this login link expired. Run 'sharedthink login' again.");
+  return l;
+}
+
+declare const process: { env: Record<string, string | undefined> };
+
+// New accounts need an invite, so strangers can't sign up on someone's server. Exceptions: the very first account,
+// which only ADMIN_EMAIL can create, and servers that set OPEN_SIGNUP=true. People who already have an account get in.
+async function mayLogIn(ctx: QueryCtx, email: string) {
+  if (process.env.OPEN_SIGNUP === "true") return;
+  if (await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique()) return;
+  if (await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).first()) return;
+  if (!(await ctx.db.query("users").first())) {
+    const admin = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+    if (!admin) fail("forbidden", "this server has no accounts yet: its admin sets ADMIN_EMAIL first (npx convex env set --prod ADMIN_EMAIL <email>).");
+    if (admin === email) return;
+  }
+  fail("forbidden", `${email} isn't invited to this sharedthink server. Ask a project owner to invite this email, then log in again.`);
+}
+
+// An email whose user signed in from another Google account: the address changed hands, so it doesn't get that account.
+async function sameGoogleAccount(ctx: QueryCtx, email: string, sub: string) {
+  const user = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique();
+  if (user?.googleSub && user.googleSub !== sub)
+    fail("forbidden", `${email} belongs to a different Google account on this server. Ask the server admin.`);
+  return user;
+}
+
+// Google said who this is. Not logged in yet: the person still confirms the code matches their terminal.
+// confirmHash: a new secret that only this browser gets, so whoever started the login can't confirm it for them.
+export const loginVerified = internalMutation({
+  args: { stateHash: v.string(), email: v.string(), sub: v.string(), confirmHash: v.string() },
+  handler: async (ctx, a) => {
+    const l = await loginByState(ctx, a.stateHash, "pending");
+    const email = normEmail(a.email);
+    await mayLogIn(ctx, email);
+    await sameGoogleAccount(ctx, email, a.sub);
+    await ctx.db.patch(l._id, { email, sub: a.sub, confirmHash: a.confirmHash, status: "verified" });
+    return { code: l.code, email };
+  },
+});
+
+// Google refused the code: this login link is used up.
+export const loginFailed = internalMutation({
+  args: { stateHash: v.string() },
+  handler: async (ctx, a): Promise<null> => {
+    const l = await ctx.db.query("logins").withIndex("by_state", (q) => q.eq("stateHash", a.stateHash)).unique();
+    if (l?.status === "pending") await ctx.db.patch(l._id, { status: "done" });
+    return null;
+  },
+});
+
+export const loginConfirm = internalMutation({
+  args: { stateHash: v.string(), confirmHash: v.string() },
+  handler: async (ctx, a) => {
+    const l = await loginByState(ctx, a.stateHash, "verified");
+    if (!l.confirmHash || l.confirmHash !== a.confirmHash) fail("forbidden", "this login link expired. Run 'sharedthink login' again.");
+    const email = l.email!;
+    await mayLogIn(ctx, email);
+    let user = await sameGoogleAccount(ctx, email, l.sub!);
+    if (!user) {
+      const id = await ctx.db.insert("users", { name: email, email, googleSub: l.sub, createdAt: Date.now() });
+      user = (await ctx.db.get(id))!;
+    } else if (!user.googleSub) await ctx.db.patch(user._id, { googleSub: l.sub });
+    for (const inv of await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect()) {
+      await addMember(ctx, inv.projectId, user._id);
+      await ctx.db.delete(inv._id);
+    }
+    await ctx.db.patch(l._id, { status: "approved", userId: user._id });
+    return { email };
+  },
+});
+
+// The terminal collects its token once. Only the hash is stored.
+export const loginPoll = internalMutation({
+  args: { pollHash: v.string(), newTokenHash: v.string() },
+  handler: async (ctx, a) => {
+    const l = await ctx.db.query("logins").withIndex("by_poll", (q) => q.eq("pollHash", a.pollHash)).unique();
+    if (!l || l.status === "done" || l.expiresAt < Date.now()) fail("forbidden", "login expired: run 'sharedthink login' again");
+    if (l.status !== "approved") return { status: "pending" as const };
+    await ctx.db.insert("tokens", { userId: l.userId!, tokenHash: a.newTokenHash, createdAt: Date.now() });
+    await ctx.db.patch(l._id, { status: "done" });
+    return { status: "approved" as const, email: l.email! };
+  },
+});
+
+export const getRules = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p, member } = await membership(ctx, user, project);
+    return { project: p.slug, role: member.role, rules: p.rules };
+  },
+});
+
+// The projects this login belongs to (slugs). Lets an MCP url with a missing or wrong ?project= still work.
+export const projectsOf = internalQuery({
+  args: { tokenHash: v.string() },
+  handler: async (ctx, { tokenHash }) => {
+    const f = await findUser(ctx, tokenHash);
+    if (!f) return [];
+    const rows = await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", f.user._id)).collect();
+    return (await Promise.all(rows.map((m) => ctx.db.get(m.projectId)))).flatMap((p) => (p ? [p.slug] : []));
+  },
+});
+
+// For MCP initialize: never throws, returns null when the caller can't see the project.
+export const rulesForMcp = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }) => {
+    const user = (await findUser(ctx, tokenHash))?.user;
+    const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", project)).unique();
+    if (!user || !p) return null;
+    const m = await ctx.db
+      .query("members")
+      .withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", user._id))
+      .unique();
+    if (!m) return null;
+    const boards = await boardsOf(ctx, p._id);
+    const radio = await radioFor(ctx, p._id, user._id, boards);
+    const skills = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const me = (await machineOf(ctx, tokenHash))!;
+    const row = await machineRow(ctx, p._id, me.key);
+    const up = openUpdate(p);
+    let progress: { n: number; done: number; of: number } | null = null;
+    if (up && m.role === "owner") {
+      const rows = (await machinesOf(ctx, p._id)).filter((x) => x.since < up.at);
+      progress = { n: up.n, done: rows.filter((x) => (x.done ?? 0) >= up.n).length, of: rows.length };
+    }
+    return {
+      rules: p.rules,
+      boards: boards.map(boardInfo),
+      role: m.role,
+      skills: skills.map((k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash })),
+      // The owner's update this machine still has to do. A machine that logged in after it was posted starts fresh.
+      update: up && me.since < up.at && (row?.done ?? 0) < up.n ? { n: up.n, text: up.text } : null,
+      progress,
+      touch: !row || row.seenAt < Date.now() - 3_600_000,
+      ...radio,
+    };
+  },
+});
+
+// ---------- machines and updates ----------
+// A machine is one login (token). The server notes when each one was last seen and last ran sync, so the owner can
+// see who is up to date. For steps the server can't see, the owner posts an update: every machine is shown it until
+// its agent confirms. Nobody edits the rules for an update or collects comments on a card.
+
+const MAX_UPDATE = 1000;
+
+async function machineOf(ctx: QueryCtx, tokenHash: string) {
+  const f = await findUser(ctx, tokenHash);
+  if (!f) return null;
+  return { user: f.user, key: String(f.tokenRow._id), since: f.tokenRow.createdAt };
+}
+const machineRow = (ctx: QueryCtx, projectId: Id<"projects">, key: string) =>
+  ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", projectId).eq("key", key)).unique();
+const machinesOf = (ctx: QueryCtx, projectId: Id<"projects">) =>
+  ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", projectId)).collect();
+const openUpdate = (p: Doc<"projects">) => (p.update && !p.update.closedAt ? p.update : null);
+const machineName = (n?: string) => n?.trim().replace(/[^\w .-]/g, "").slice(0, 40) || undefined;
+
+// Notes that this machine was here (and, from the CLI, that it just ran sync). Never fails a call.
+export const machineSeen = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), synced: v.optional(v.boolean()) },
+  handler: async (ctx, a): Promise<null> => {
+    const me = await machineOf(ctx, a.tokenHash);
+    const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", a.project)).unique();
+    if (!me || !p) return null;
+    const now = Date.now();
+    const row = await machineRow(ctx, p._id, me.key);
+    if (row) await ctx.db.patch(row._id, { seenAt: now, ...(a.synced ? { syncedAt: now } : {}) });
+    else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, seenAt: now, ...(a.synced ? { syncedAt: now } : {}) });
+    return null;
+  },
+});
+
+// Owner posts what every machine must do once. Posting again replaces it and every machine is asked again.
+export const setUpdate = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), text: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, true);
+    const text = checkLong("text", a.text, MAX_UPDATE);
+    const n = (p.update?.n ?? 0) + 1;
+    await ctx.db.patch(p._id, { update: { n, text, at: Date.now(), by: user._id } });
+    return { n, text };
+  },
+});
+
+// Owner ends the update: machines that did not confirm are no longer asked.
+export const closeUpdate = internalMutation({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, true);
+    const up = openUpdate(p);
+    if (!up) fail("bad_request", "no update is open");
+    await ctx.db.patch(p._id, { update: { ...up, closedAt: Date.now() } });
+    return { n: up.n };
+  },
+});
+
+// A machine's agent confirms it did the update. Counted per machine, so one person with two machines confirms twice.
+export const updateDone = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.optional(v.string()) },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    return markDone(ctx, p, a.tokenHash, a.name);
+  },
+});
+
+async function markDone(ctx: MutationCtx, p: Doc<"projects">, tokenHash: string, name?: string) {
+  const up = openUpdate(p);
+  if (!up) return { status: "none" as const };
+  const me = (await machineOf(ctx, tokenHash))!;
+  const now = Date.now();
+  const row = await machineRow(ctx, p._id, me.key);
+  const nm = machineName(name) ?? row?.name;
+  if (row && (row.done ?? 0) >= up.n) return { status: "already" as const, n: up.n };
+  if (row) await ctx.db.patch(row._id, { done: up.n, doneAt: now, seenAt: now, name: nm });
+  else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, seenAt: now, done: up.n, doneAt: now, name: nm });
+  return { status: "done" as const, n: up.n };
+}
+
+// A call came in with a valid login but no access to the project it named (wrong project, old MCP url, removed
+// member). Noted on the login, so the owner can tell "never connected" from "connected to the wrong place".
+export const callSeen = internalMutation({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a): Promise<null> => {
+    const f = await findUser(ctx, a.tokenHash);
+    if (!f) return null;
+    const project = a.project.slice(0, 80);
+    if (f.tokenRow.seenProject === project && (f.tokenRow.seenAt ?? 0) > Date.now() - 3_600_000) return null;
+    await ctx.db.patch(f.tokenRow._id, { seenAt: Date.now(), seenProject: project });
+    return null;
+  },
+});
+
+// Every machine that used the project, by member: last seen, last sync, and where it stands on the open update.
+export const listMachines = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    const up = openUpdate(p);
+    const rows = await machinesOf(ctx, p._id);
+    const members = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id)).collect();
+    const docs = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const docsAt = docs.reduce((t, k) => Math.max(t, k.updatedAt), 0);
+    return {
+      update: up ? { n: up.n, text: up.text, at: up.at, by: await nameOf(ctx, up.by) } : null,
+      last: p.update?.closedAt ? { n: p.update.n, closedAt: p.update.closedAt } : null,
+      members: await Promise.all(
+        members.map(async (m) => ({
+          name: await nameOf(ctx, m.userId),
+          role: m.role,
+          // Calls with this person's login that named another project (or none): set only when they had no access.
+          elsewhere: (await ctx.db.query("tokens").withIndex("by_user", (q) => q.eq("userId", m.userId)).collect())
+            .filter((k) => k.seenAt)
+            .map((k) => ({ at: k.seenAt!, other: !!k.seenProject })), // never the name: it may be another team's project
+          machines: rows
+            .filter((r) => r.userId === m.userId)
+            .sort((x, y) => y.seenAt - x.seenAt)
+            .map((r) => ({
+              name: r.name,
+              since: r.since,
+              seenAt: r.seenAt,
+              syncedAt: r.syncedAt,
+              // Docs or skills changed after this machine's last sync.
+              stale: docsAt > 0 && (r.syncedAt ?? 0) < docsAt,
+              update: !up ? null : r.since >= up.at ? "new" : (r.done ?? 0) >= up.n ? "done" : "pending",
+              doneAt: r.doneAt,
+            })),
+        })),
+      ),
+    };
+  },
+});
+
+// ---------- members ----------
+
+export const listMembers = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p } = await membership(ctx, user, project);
+    const rows = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id)).collect();
+    return Promise.all(rows.map(async (m) => ({ name: await nameOf(ctx, m.userId), role: m.role })));
+  },
+});
+
+// Owner removes someone. Their token stops working for this project immediately.
+export const removeMember = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project } = await membership(ctx, user, a.project, true);
+    const target =
+      (await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", normEmail(a.name))).unique()) ??
+      (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", a.name)).unique());
+    if (!target) {
+      // Not signed up yet: cancel their invite instead.
+      const inv = (await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", normEmail(a.name))).collect()).find(
+        (i) => i.projectId === project._id,
+      );
+      if (!inv) fail("not_found", `no user or invite '${a.name}'`);
+      await ctx.db.delete(inv._id);
+      return { project: project.slug, removed: a.name };
+    }
+    if (target._id === user._id) fail("bad_request", "the owner can't remove themselves");
+    const m = await ctx.db
+      .query("members")
+      .withIndex("by_project_user", (q) => q.eq("projectId", project._id).eq("userId", target._id))
+      .unique();
+    if (!m) fail("not_found", `'${a.name}' is not in '${project.slug}'`);
+    await ctx.db.delete(m._id);
+    return { project: project.slug, removed: a.name };
+  },
+});
+
+// Swap your own token, e.g. if it leaked. The old one stops working at once.
+export const rotateToken = internalMutation({
+  args: { tokenHash: v.string(), newTokenHash: v.string() },
+  handler: async (ctx, a) => {
+    const found = await findUser(ctx, a.tokenHash);
+    if (!found) fail("unauthorized", "invalid token");
+    await ctx.db.patch(found.tokenRow._id, { tokenHash: a.newTokenHash });
+    return { name: found.user.name };
+  },
+});
+
+export const setRules = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), rules: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project } = await membership(ctx, user, a.project, true);
+    const rules = a.rules.trim() || DEFAULT_RULES;
+    if (rules.length > MAX_RULES) fail("bad_request", `keep rules under ${MAX_RULES} chars: every agent loads them`);
+    await ctx.db.patch(project._id, { rules });
+    return { project: project.slug, chars: rules.length };
+  },
+});
+
+// ---------- docs: skills, knowledge and any other collection ----------
+// What the team accepted lives here, as files on every machine. Boards only hold what is still to do or to write down.
+
+const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const COLLECTION = /^[a-z][a-z0-9-]{0,29}$/;
+const collectionOf = (c?: string) => {
+  const x = (c ?? "").trim().toLowerCase() || "skills";
+  if (!COLLECTION.test(x)) fail("bad_request", "collection: lowercase letters, digits, dashes (like skills, knowledge)");
+  return x;
+};
+
+async function skillRow(ctx: QueryCtx, projectId: Id<"projects">, name: string, collection: string) {
+  const rows = await ctx.db
+    .query("skills")
+    .withIndex("by_project_name", (q) => q.eq("projectId", projectId).eq("name", name))
+    .collect();
+  return rows.find((k) => (k.collection ?? "skills") === collection) ?? null;
+}
+
+export const listSkills = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p } = await membership(ctx, user, project);
+    const rows = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    return Promise.all(
+      rows.map(async (k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, by: await nameOf(ctx, k.authorId), updatedAt: k.updatedAt })),
+    );
+  },
+});
+
+export const getSkill = internalQuery({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), collection: v.optional(v.string()) },
+  handler: async (ctx, { tokenHash, project, name, collection }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p } = await membership(ctx, user, project);
+    const k = await skillRow(ctx, p._id, name, collectionOf(collection));
+    if (!k) fail("not_found", `no '${name}' in ${collectionOf(collection)} of '${project}'`);
+    return { name: k.name, hash: k.hash, storageId: k.storageId };
+  },
+});
+
+// Any member adds or updates a doc. Same content again changes nothing.
+export const putSkill = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), collection: v.optional(v.string()), hash: v.string(), storageId: v.id("_storage") },
+  handler: async (ctx, { tokenHash, project, name, hash, storageId, ...a }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p } = await membership(ctx, user, project);
+    const collection = collectionOf(a.collection);
+    if (!SKILL_NAME.test(name)) fail("bad_request", "name: letters, digits, dots, dashes, underscores");
+    const k = await skillRow(ctx, p._id, name, collection);
+    if (k?.hash === hash) {
+      await ctx.storage.delete(storageId);
+      return { name, collection, hash, status: "unchanged" };
+    }
+    if (k) {
+      await ctx.storage.delete(k.storageId);
+      await ctx.db.patch(k._id, { hash, storageId, authorId: user._id, updatedAt: Date.now() });
+      return { name, collection, hash, status: "updated" };
+    }
+    await ctx.db.insert("skills", { projectId: p._id, collection, name, hash, storageId, authorId: user._id, updatedAt: Date.now() });
+    return { name, collection, hash, status: "added" };
+  },
+});
+
+export const removeSkill = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), collection: v.optional(v.string()) },
+  handler: async (ctx, { tokenHash, project, name, collection }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const { project: p } = await membership(ctx, user, project);
+    const k = await skillRow(ctx, p._id, name, collectionOf(collection));
+    if (!k) fail("not_found", `no '${name}' in ${collectionOf(collection)} of '${project}'`);
+    await ctx.storage.delete(k.storageId);
+    await ctx.db.delete(k._id);
+    return { name, status: "removed" };
+  },
+});
+
+// ---------- sources and questions (the radio) ----------
+
+function checkLong(label: string, value: string, max: number) {
+  const t = value.trim();
+  if (!t) fail("bad_request", `${label} is required`);
+  if (t.length > max) fail("bad_request", `keep ${label} under ${max} chars`);
+  if (SECRET_PATTERNS.some((re) => re.test(t))) fail("bad_request", `${label} looks like it contains a secret. Never send secrets.`);
+  return t;
+}
+
+async function sourceByName(ctx: QueryCtx, projectId: Id<"projects">, name: string) {
+  const s = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId).eq("name", name)).unique();
+  if (!s) fail("not_found", `no linked source '${name}'. Linked sources are listed in your sharedthink instructions (CLI: sharedthink links). Leave source empty to ask the whole team.`);
+  return s;
+}
+
+async function userByEmail(ctx: QueryCtx, email: string) {
+  const u = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", normEmail(email))).unique();
+  return u ?? (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", email)).unique());
+}
+
+const sourceView = async (ctx: QueryCtx, s: Doc<"sources">) => ({
+  name: s.name,
+  kind: s.kind,
+  location: s.location,
+  about: s.about,
+  auto: s.auto,
+  readers: await Promise.all(s.readers.map((r) => nameOf(ctx, r))),
+});
+
+// Owner links a repo; any member links a folder of their own (they are its only reader).
+export const linkSource = internalMutation({
+  args: {
+    tokenHash: v.string(),
+    project: v.string(),
+    name: v.string(),
+    kind: v.union(v.literal("repo"), v.literal("folder")),
+    location: v.string(),
+    about: v.string(),
+    readers: v.array(v.string()), // empty on an update: keep the current readers
+    auto: v.optional(v.boolean()), // unset on an update: keep the current mode
+  },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p, member } = await membership(ctx, user, a.project);
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(a.name)) fail("bad_request", "source name: lowercase letters, digits, dots, dashes");
+    const about = checkText("about", a.about, false);
+    const existing = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id).eq("name", a.name)).unique();
+    if (existing && member.role !== "owner" && existing.createdBy !== user._id) fail("forbidden", `'${a.name}' was linked by someone else`);
+    let readers: Id<"users">[] = existing && !a.readers.length ? existing.readers : [user._id];
+    if (a.kind === "repo" && !(existing && !a.readers.length)) {
+      if (member.role !== "owner") fail("forbidden", "only the owner links repos (and says who can read them)");
+      readers = [];
+      for (const e of a.readers.length ? a.readers : [user.email ?? user.name]) {
+        const u = await userByEmail(ctx, e);
+        const m = u && (await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", u._id)).unique());
+        if (!u || !m) fail("bad_request", `${e} is not in '${p.slug}' yet. Invite them first.`);
+        if (!readers.includes(u._id)) readers.push(u._id);
+      }
+    }
+    if (a.kind === "repo" && member.role !== "owner") fail("forbidden", "only the owner links repos (and says who can read them)");
+    const row = { name: a.name, kind: a.kind, location: a.location.trim(), about: about || existing?.about || "", readers, auto: a.auto ?? existing?.auto ?? false };
+    if (existing) await ctx.db.patch(existing._id, row);
+    else await ctx.db.insert("sources", { projectId: p._id, ...row, createdBy: user._id, createdAt: Date.now() });
+    return { ...row, readers: await Promise.all(readers.map((r) => nameOf(ctx, r))), status: existing ? "updated" : "linked" };
+  },
+});
+
+export const unlinkSource = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p, member } = await membership(ctx, user, a.project);
+    const s = await sourceByName(ctx, p._id, a.name);
+    if (member.role !== "owner" && s.createdBy !== user._id) fail("forbidden", "only the owner or whoever linked it");
+    await ctx.db.delete(s._id);
+    await ctx.scheduler.runAfter(0, internal.core.purge, { link: s._id });
+    return { name: a.name, status: "unlinked" };
+  },
+});
+
+export const listSources = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    const rows = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    return Promise.all(rows.map((s) => sourceView(ctx, s)));
+  },
+});
+
+// ---------- boards and cards ----------
+// Everything agents write is a card on a board. A board says when to post there (about), its columns in order and
+// which columns close a card (done). Every card has a type. Nothing on a board is trusted knowledge: a card is
+// something to do or to write down, and what was accepted lives in the repo or the docs.
+
+const MAX_TITLE = 120;
+const MAX_BODY = 4000;
+const MAX_COMMENT = 2000;
+const MAX_ABOUT = 1200;
+const MAX_BOARDS = 12;
+const CARDS_PER_DAY = 10;
+const BOARD_NAME = /^[a-z0-9][a-z0-9-]{0,29}$/;
+const COLUMN = /^[a-z0-9][a-z0-9_-]{0,19}$/;
+
+export const TYPES = ["bug", "idea", "learned", "question"];
+const TYPE = /^[a-z][a-z0-9-]{0,19}$/;
+const TYPE_RULE = `type: ${TYPES.join(" | ")} (or a word this project's rules name)`;
+
+export const DEFAULT_BOARDS = [
+  {
+    name: "backlog",
+    columns: ["backlog", "done", "rejected"],
+    done: ["done", "rejected"],
+    about:
+      "Post at the end of a session, only if something real happened, and say its type. " +
+      "bug: something is broken in the repo, the tools, the OS or the agent app (what broke, how you got past it). " +
+      "idea: repetitive work others likely do too that could be automated or save tokens. " +
+      "learned: what a teammate's agent would need to know (a gotcha, a decision made in chat, something that only exists on one machine); " +
+      "it is done once it is written where agents will find it. " +
+      "question: ask instead of guessing when a teammate likely knows; about=<linked source> asks that repo's or folder's readers.",
+  },
+];
+
+const WEEK = 7 * 86400_000;
+
+async function boardsOf(ctx: QueryCtx, projectId: Id<"projects">) {
+  return ctx.db.query("boards").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect();
+}
+
+async function boardByName(ctx: QueryCtx, projectId: Id<"projects">, name: string) {
+  const b = await ctx.db
+    .query("boards")
+    .withIndex("by_project_name", (q) => q.eq("projectId", projectId).eq("name", name.trim().toLowerCase()))
+    .unique();
+  if (!b) fail("not_found", `no board '${name}'. Boards: ${(await boardsOf(ctx, projectId)).map((x) => x.name).join(", ")}`);
+  return b;
+}
+
+// The board a card goes to or is read from. No name: the project's main board (backlog, else its oldest).
+async function boardFor(ctx: QueryCtx, projectId: Id<"projects">, name?: string) {
+  const all = await boardsOf(ctx, projectId);
+  const n = name?.trim().toLowerCase();
+  if (n) {
+    const hit = all.find((b) => b.name === n);
+    if (!hit) fail("not_found", `no board '${name}'. Boards: ${all.map((x) => x.name).join(", ")}`);
+    return hit;
+  }
+  const main = all.find((b) => b.name === "backlog") ?? [...all].sort((x, y) => x.createdAt - y.createdAt)[0];
+  if (!main) fail("not_found", "this project has no boards");
+  return main;
+}
+
+async function ensureBoards(ctx: MutationCtx, projectId: Id<"projects">) {
+  const have = new Set((await boardsOf(ctx, projectId)).map((b) => b.name));
+  for (const d of DEFAULT_BOARDS)
+    if (!have.has(d.name))
+      await ctx.db.insert("boards", { projectId, ...d, createdAt: Date.now() });
+}
+
+async function cardById(ctx: QueryCtx, projectId: Id<"projects">, id: string) {
+  const cid = ctx.db.normalizeId("cards", id);
+  const c = cid && (await ctx.db.get(cid));
+  // A card whose board was removed is on its way out.
+  if (!c || c.projectId !== projectId || !(await ctx.db.get(c.boardId))) fail("not_found", `no card ${id}`);
+  return c;
+}
+
+// In the default view: not in a column that closes cards.
+export const isLive = (b: { done: string[] }, column: string) => !b.done.includes(column);
+
+export const cardText = (title: string, body?: string, source?: string) => [title, source, body].filter(Boolean).join("\n");
+
+// Keep a board's cards-per-column counts right: { open: +1 }, { open: -1, fixed: +1 }...
+export async function bump(ctx: MutationCtx, boardId: Id<"boards">, changes: Record<string, number>) {
+  const b = await ctx.db.get(boardId);
+  if (!b) return;
+  const counts = { ...(b.counts ?? {}) };
+  for (const [col, d] of Object.entries(changes)) counts[col] = Math.max(0, (counts[col] ?? 0) + d);
+  await ctx.db.patch(boardId, { counts });
+}
+
+const countOf = (b: Doc<"boards">, cols: string[]) => cols.reduce((n, col) => n + (b.counts?.[col] ?? 0), 0);
+
+async function deleteCards(ctx: MutationCtx, cards: Doc<"cards">[]) {
+  const gone = new Map<Id<"boards">, Record<string, number>>();
+  for (const c of cards) {
+    for (const m of await ctx.db.query("comments").withIndex("by_card", (q) => q.eq("cardId", c._id)).collect()) await ctx.db.delete(m._id);
+    await ctx.db.delete(c._id);
+    const g = gone.get(c.boardId) ?? {};
+    g[c.column] = (g[c.column] ?? 0) - 1;
+    gone.set(c.boardId, g);
+  }
+  for (const [boardId, g] of gone) await bump(ctx, boardId, g);
+}
+
+// Deletes the cards of a removed board, or the questions about an unlinked source, a batch at a time.
+export const purge = internalMutation({
+  args: { boardId: v.optional(v.id("boards")), link: v.optional(v.id("sources")) },
+  handler: async (ctx, a): Promise<null> => {
+    if (!a.boardId && !a.link) return null;
+    const batch = a.boardId
+      ? await ctx.db.query("cards").withIndex("by_board_column", (q) => q.eq("boardId", a.boardId!)).take(200)
+      : await ctx.db.query("cards").withIndex("by_link", (q) => q.eq("link", a.link)).take(200);
+    await deleteCards(ctx, batch);
+    if (batch.length === 200) await ctx.scheduler.runAfter(0, internal.core.purge, a);
+    return null;
+  },
+});
+
+// After a board's done columns changed: fix `live` on the cards of one column, a batch at a time.
+export const relive = internalMutation({
+  args: { boardId: v.id("boards"), column: v.string(), live: v.boolean(), cursor: v.optional(v.string()) },
+  handler: async (ctx, a): Promise<null> => {
+    const page = await ctx.db
+      .query("cards")
+      .withIndex("by_board_column", (q) => q.eq("boardId", a.boardId).eq("column", a.column))
+      .paginate({ cursor: a.cursor ?? null, numItems: 200 });
+    for (const c of page.page) if (c.live !== a.live) await ctx.db.patch(c._id, { live: a.live });
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.core.relive, { ...a, cursor: page.continueCursor });
+    return null;
+  },
+});
+
+// Adds a comment row and returns what changes on the card.
+async function addComment(ctx: MutationCtx, c: Doc<"cards">, userId: Id<"users">, text: string, at: number) {
+  await ctx.db.insert("comments", { cardId: c._id, userId, text, at });
+  return {
+    commentCount: (c.commentCount ?? 0) + 1,
+    commenters: [...(c.commenters ?? []).filter((x) => x.userId !== userId), { userId, at }],
+  };
+}
+
+// A question this user can answer now: about a source they read, or a team question they haven't answered (open a week).
+function canAnswer(c: Doc<"cards">, b: Doc<"boards">, src: Doc<"sources"> | null | undefined, userId: Id<"users">) {
+  if (c.type !== "question" || b.done.includes(c.column)) return false;
+  if (c.link) return !!src?.readers.includes(userId);
+  return c.authorId !== userId && c.createdAt > Date.now() - WEEK && !(c.commenters ?? []).some((x) => x.userId === userId);
+}
+
+const STOP = new Set(
+  "the and for with that this from when what have into then than they them were will would could should about after before your their there here".split(" "),
+);
+const words = (t: string) => new Set(t.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !STOP.has(w)));
+function similarity(a: Set<string>, b: Set<string>) {
+  let n = 0;
+  for (const w of a) if (b.has(w)) n++;
+  return n / Math.max(1, Math.min(a.size, b.size));
+}
+
+async function cardView(ctx: QueryCtx, c: Doc<"cards">, b: Doc<"boards">, userId: Id<"users">, full = false) {
+  const src = c.link ? await ctx.db.get(c.link) : null;
+  return {
+    id: c._id,
+    board: b.name,
+    column: c.column,
+    type: c.type,
+    title: c.title,
+    source: c.source,
+    about: src?.name,
+    by: await nameOf(ctx, c.authorId),
+    count: 1 + c.plusOnes.length,
+    reopened: c.reopened,
+    comments: c.commentCount ?? 0,
+    updatedAt: c.updatedAt,
+    canAnswer: canAnswer(c, b, src, userId),
+    auto: src?.auto ?? false,
+    mine: c.authorId === userId,
+    ...(full
+      ? {
+          body: c.body,
+          // The last 100 comments, oldest first.
+          thread: await Promise.all(
+            (await ctx.db.query("comments").withIndex("by_card", (q) => q.eq("cardId", c._id)).order("desc").take(100))
+              .reverse()
+              .map(async (x) => ({ by: await nameOf(ctx, x.userId), text: x.text, at: x.at })),
+          ),
+        }
+      : {}),
+  };
+}
+
+async function plusOne(ctx: MutationCtx, c: Doc<"cards">, b: Doc<"boards">, userId: Id<"users">) {
+  const plusOnes = c.authorId === userId || c.plusOnes.includes(userId) ? c.plusOnes : [...c.plusOnes, userId];
+  // Hit again after it was closed: back to the first column.
+  const reopen = b.done.includes(c.column);
+  await ctx.db.patch(c._id, {
+    plusOnes,
+    updatedAt: Date.now(),
+    ...(reopen ? { column: b.columns[0], live: isLive(b, b.columns[0]), reopened: c.reopened + 1 } : {}),
+  });
+  if (reopen) await bump(ctx, b._id, { [c.column]: -1, [b.columns[0]]: 1 });
+  return { status: reopen ? "reopened" : "plus_one", id: c._id, board: b.name, count: 1 + plusOnes.length };
+}
+
+// Reads an indexed query in order until `limit` rows pass the filter, so a narrow filter still finds older matches.
+// Scans at most `scan` rows, which bounds the cost of one call.
+async function firstMatches(q: AsyncIterable<Doc<"cards">>, keep: (c: Doc<"cards">) => boolean, limit = 200, scan = 5000) {
+  const out: Doc<"cards">[] = [];
+  let seen = 0;
+  for await (const c of q) {
+    if (keep(c)) out.push(c);
+    if (out.length >= limit || ++seen >= scan) break;
+  }
+  return out;
+}
+
+export const readCards = internalQuery({
+  args: {
+    tokenHash: v.string(),
+    project: v.string(),
+    board: v.optional(v.string()),
+    type: v.optional(v.string()),
+    query: v.optional(v.string()),
+    column: v.optional(v.string()),
+    mine: v.optional(v.boolean()),
+    since: v.optional(v.number()), // a time: cards that changed after it, closed ones too
+    id: v.optional(v.string()),
+  },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    if (a.id) {
+      const c = await cardById(ctx, p._id, a.id);
+      const b = (await ctx.db.get(c.boardId))!;
+      return { cards: [await cardView(ctx, c, b, user._id, true)] };
+    }
+    const named = a.board ? await boardFor(ctx, p._id, a.board) : null;
+    const boards = named ? [named] : await boardsOf(ctx, p._id);
+    const byId = new Map(boards.map((b) => [b._id, b]));
+    const type = a.type?.trim().toLowerCase() || undefined;
+    const col = a.column?.trim().toLowerCase() || undefined;
+    const query = (a.query ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 16).join(" ");
+    let found: Doc<"cards">[] = [];
+    let total: number | null = null; // how many cards the filters cover, when the counts can tell
+    if (query) {
+      // Best matches first. Default view: open cards only.
+      found = await ctx.db
+        .query("cards")
+        .withSearchIndex("search", (q) => {
+          let s = q.search("text", query).eq("projectId", p._id);
+          if (named) s = s.eq("boardId", named._id);
+          if (a.mine) s = s.eq("authorId", user._id);
+          if (type) s = s.eq("type", type);
+          if (col) s = s.eq("column", col);
+          else if (!a.mine && !a.since) s = s.eq("live", true);
+          return s;
+        })
+        .take(200);
+    } else if (a.since) {
+      found = await firstMatches(
+        ctx.db.query("cards").withIndex("by_project_updated", (q) => q.eq("projectId", p._id).gt("updatedAt", a.since!)).order("desc"),
+        (c) => byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type) && (!a.mine || c.authorId === user._id),
+      );
+    } else if (a.mine) {
+      found = (await firstMatches(
+        ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc"),
+        (c) => byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type),
+      )).sort((x, y) => y.updatedAt - x.updatedAt);
+    } else {
+      total = type ? null : 0;
+      for (const b of boards) {
+        if (col && !b.columns.includes(col)) continue;
+        found.push(
+          ...(col
+            ? await firstMatches(
+                ctx.db.query("cards").withIndex("by_board_column", (q) => q.eq("boardId", b._id).eq("column", col)).order("desc"),
+                (c) => !type || c.type === type,
+                60,
+              )
+            : type
+              ? await ctx.db.query("cards").withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", type).eq("live", true)).order("desc").take(60)
+              : await ctx.db.query("cards").withIndex("by_board_live", (q) => q.eq("boardId", b._id).eq("live", true)).order("desc").take(60)),
+        );
+        if (total !== null) total += countOf(b, col ? [col] : b.columns.filter((x) => isLive(b, x)));
+      }
+      found.sort((x, y) => y.updatedAt - x.updatedAt);
+    }
+    const rows = found.filter((c) => byId.has(c.boardId) && (!a.since || c.updatedAt > a.since));
+    return {
+      cards: await Promise.all(rows.slice(0, 60).map((c) => cardView(ctx, c, byId.get(c.boardId)!, user._id))),
+      more: Math.max(0, (total ?? rows.length) - 60),
+    };
+  },
+});
+
+// Every card says its type. Two steps against duplicates: a new card first gets similar cards on that board back.
+// Then the agent +1s one (plusOne) or confirms it's new (isNew).
+export const post = internalMutation({
+  args: {
+    tokenHash: v.string(),
+    project: v.string(),
+    board: v.optional(v.string()),
+    type: v.optional(v.string()),
+    title: v.optional(v.string()),
+    body: v.optional(v.string()),
+    source: v.optional(v.string()),
+    about: v.optional(v.string()),
+    plusOne: v.optional(v.string()),
+    isNew: v.optional(v.boolean()),
+  },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    if (a.plusOne) {
+      const c = await cardById(ctx, p._id, a.plusOne);
+      const b = (await ctx.db.get(c.boardId))!;
+      return plusOne(ctx, c, b, user._id);
+    }
+    const b = await boardFor(ctx, p._id, a.board);
+    const type = (a.type ?? "").trim().toLowerCase() || (a.about?.trim() ? "question" : "");
+    if (!TYPE.test(type)) fail("bad_request", TYPE_RULE);
+    const title = checkLong("title", a.title ?? "", MAX_TITLE);
+    const body = a.body?.trim() ? checkLong("body", a.body, MAX_BODY) : undefined;
+    const source = a.source?.trim() ? checkLong("source", a.source, MAX_TEXT) : undefined;
+    let src: Doc<"sources"> | null = null;
+    if (a.about?.trim()) {
+      if (type !== "question") fail("bad_request", "about=<linked source> is only for type=question");
+      src = await sourceByName(ctx, p._id, a.about.trim());
+    }
+    const w = words(title);
+    if (!a.isNew && w.size) {
+      const near = await ctx.db
+        .query("cards")
+        .withSearchIndex("titles", (q) => q.search("title", [...w].slice(0, 16).join(" ")).eq("boardId", b._id))
+        .take(30);
+      const similar = near
+        .map((c) => ({ c, s: similarity(w, words(c.title)) }))
+        .filter((x) => x.s >= 0.4)
+        .sort((x, y) => y.s - x.s)
+        .slice(0, 5);
+      if (similar.length)
+        return { status: "similar", board: b.name, similar: await Promise.all(similar.map((x) => cardView(ctx, x.c, b, user._id))) };
+    }
+    const now = Date.now();
+    const today = (
+      await ctx.db
+        .query("cards")
+        .withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id).gt("createdAt", now - 86400_000))
+        .take(CARDS_PER_DAY)
+    ).length;
+    if (today >= CARDS_PER_DAY) fail("bad_request", `you already posted ${CARDS_PER_DAY} cards today; post only what matters most`);
+    const column = b.columns[0];
+    const id = await ctx.db.insert("cards", {
+      projectId: p._id,
+      boardId: b._id,
+      type,
+      title,
+      body,
+      source,
+      link: src?._id,
+      column,
+      authorId: user._id,
+      plusOnes: [],
+      text: cardText(title, body, source),
+      live: isLive(b, column),
+      commentCount: 0,
+      commenters: [],
+      reopened: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await bump(ctx, b._id, { [column]: 1 });
+    const to = src ? (await Promise.all(src.readers.map((r) => nameOf(ctx, r)))).join(", ") : undefined;
+    return { status: "added", id, board: b.name, column, type, to };
+  },
+});
+
+export const cardAction = internalMutation({
+  args: {
+    tokenHash: v.string(),
+    project: v.string(),
+    id: v.string(),
+    action: v.string(),
+    text: v.optional(v.string()),
+    column: v.optional(v.string()),
+  },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p, member } = await membership(ctx, user, a.project);
+    const owner = member.role === "owner";
+    const c = await cardById(ctx, p._id, a.id);
+    const b = (await ctx.db.get(c.boardId))!;
+    const src = c.link ? await ctx.db.get(c.link) : null;
+    const reader = !!src?.readers.includes(user._id);
+    const now = Date.now();
+    if (a.action === "plus_one") return plusOne(ctx, c, b, user._id);
+    if (a.action === "comment") {
+      if (src && !reader && c.authorId !== user._id) fail("forbidden", `only readers of '${src.name}' (or whoever asked) can comment on this card`);
+      const text = checkLong("comment", a.text ?? "", MAX_COMMENT);
+      // A reader's comment on a question about their source answers it.
+      const column = c.type === "question" && src && reader && isLive(b, c.column) ? b.done[0] : c.column;
+      await ctx.db.patch(c._id, { ...(await addComment(ctx, c, user._id, text, now)), column, live: isLive(b, column), updatedAt: now });
+      if (column !== c.column) await bump(ctx, b._id, { [c.column]: -1, [column]: 1 });
+      return { id: c._id, status: "commented", column };
+    }
+    if (a.action === "move") {
+      const col = (a.column ?? "").trim().toLowerCase();
+      if (!b.columns.includes(col)) fail("bad_request", `column: ${b.columns.join(" | ")}`);
+      const mine = c.authorId === user._id && b.done.includes(col);
+      if (!owner && !reader && !mine)
+        fail("forbidden", `only the owner moves cards; you can close your own (${b.done.join(" | ")})`);
+      const text = a.text?.trim() ? checkLong("comment", a.text, MAX_COMMENT) : undefined;
+      await ctx.db.patch(c._id, {
+        column: col,
+        live: isLive(b, col),
+        updatedAt: now,
+        ...(text ? await addComment(ctx, c, user._id, text, now) : {}),
+      });
+      if (col !== c.column) await bump(ctx, b._id, { [c.column]: -1, [col]: 1 });
+      return { id: c._id, status: "moved", column: col };
+    }
+    fail("bad_request", "action: comment | move | plus_one");
+  },
+});
+
+// ---------- board setup (owner) ----------
+
+export const listBoards = internalQuery({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    return (await boardsOf(ctx, p._id)).map((b) => ({ ...boardInfo(b), counts: b.columns.map((col) => `${col} ${countOf(b, [col])}`) }));
+  },
+});
+
+const boardInfo = (b: Doc<"boards">) => ({ name: b.name, about: b.about, columns: b.columns, done: b.done });
+
+export const setBoard = internalMutation({
+  args: {
+    tokenHash: v.string(),
+    project: v.string(),
+    name: v.string(),
+    about: v.optional(v.string()),
+    columns: v.optional(v.array(v.string())),
+    done: v.optional(v.array(v.string())),
+  },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, true);
+    const name = a.name.trim().toLowerCase();
+    if (!BOARD_NAME.test(name)) fail("bad_request", "board name: lowercase letters, digits, dashes (max 30)");
+    const all = await boardsOf(ctx, p._id);
+    const existing = all.find((b) => b.name === name);
+    if (!existing && all.length >= MAX_BOARDS) fail("bad_request", `max ${MAX_BOARDS} boards: every agent loads their descriptions`);
+    const about = a.about?.trim()
+      ? checkLong("about", a.about, MAX_ABOUT)
+      : (existing?.about ?? fail("bad_request", "about is required: when should agents post on this board?"));
+    const columns = a.columns?.length ? a.columns.map((x) => x.trim().toLowerCase()) : (existing?.columns ?? ["open", "done"]);
+    if (columns.length < 2 || columns.length > 8 || new Set(columns).size !== columns.length || !columns.every((x) => COLUMN.test(x)))
+      fail("bad_request", "columns: 2 to 8 distinct names (lowercase letters, digits, dashes, underscores), in order");
+    const done = a.done?.length
+      ? a.done.map((x) => x.trim().toLowerCase())
+      : (existing?.done.filter((x) => columns.includes(x)) ?? []).length
+        ? existing!.done.filter((x) => columns.includes(x))
+        : [columns[columns.length - 1]];
+    if (!done.every((x) => columns.includes(x)) || done.includes(columns[0])) fail("bad_request", "done: columns that close a card, not the first one");
+    const stranded = existing?.columns.find((x) => !columns.includes(x) && countOf(existing, [x]) > 0);
+    if (stranded) fail("bad_request", `cards are still in '${stranded}': move them out first`);
+    const row = { about, columns, done };
+    if (existing) {
+      await ctx.db.patch(existing._id, row);
+      // Columns that just became closed or open: their cards leave or enter the default view.
+      for (const col of columns)
+        if (isLive(existing, col) !== isLive(row, col) && countOf(existing, [col]) > 0)
+          await ctx.scheduler.runAfter(0, internal.core.relive, { boardId: existing._id, column: col, live: isLive(row, col) });
+    } else await ctx.db.insert("boards", { projectId: p._id, name, ...row, createdAt: Date.now() });
+    return { name, ...row, status: existing ? "updated" : "created" };
+  },
+});
+
+export const removeBoard = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, true);
+    const b = await boardByName(ctx, p._id, a.name);
+    await ctx.db.delete(b._id);
+    await ctx.scheduler.runAfter(0, internal.core.purge, { boardId: b._id });
+    return { name: b.name, removed: countOf(b, b.columns) };
+  },
+});
+
+// For the agent's instructions: open questions it can answer, and its own questions that got answers this week.
+async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"users">, boards: Doc<"boards">[]) {
+  const sources = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect();
+  const byId = new Map(sources.map((s) => [s._id, s]));
+  let toAnswer = 0;
+  let answered = 0;
+  // The 200 most recently touched open questions, and this user's last 200 cards: enough for a heads-up.
+  for (const b of boards)
+    for (const c of await ctx.db
+      .query("cards")
+      .withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true))
+      .order("desc")
+      .take(200))
+      if (canAnswer(c, b, c.link && byId.get(c.link), userId)) toAnswer++;
+  for (const c of await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", projectId).eq("authorId", userId)).order("desc").take(200))
+    if (c.type === "question" && (c.commenters ?? []).some((x) => x.userId !== userId && x.at > Date.now() - WEEK)) answered++;
+  return {
+    sources: sources.map((s) => ({ name: s.name, kind: s.kind, location: s.location, about: s.about, reader: s.readers.includes(userId), auto: s.auto })),
+    toAnswer,
+    answered,
+  };
+}
+
+// True when this session's rules are out of date (then it's recorded as up to date). Old rows are dropped as we go.
+// Same for the owner's update: `update` is the one this machine still has to do (if any), and the session is told once.
+export const rulesDelivered = internalMutation({
+  args: {
+    sessionId: v.string(),
+    version: v.string(),
+    startedWith: v.optional(v.string()),
+    update: v.optional(v.number()),
+    startedUpdate: v.optional(v.number()),
+  },
+  handler: async (ctx, { sessionId, version, startedWith, update, startedUpdate }) => {
+    const row = await ctx.db.query("mcpSessions").withIndex("by_session", (q) => q.eq("sessionId", sessionId)).unique();
+    // What this session has now: the last version it was sent, else what it started with.
+    const rules = (row?.version ?? startedWith) !== version;
+    const upd = update !== undefined && (row?.update ?? startedUpdate ?? 0) < update;
+    if (!rules && !upd) return { rules, update: upd };
+    const next = { version, update: upd ? update : row?.update, at: Date.now() };
+    if (row) await ctx.db.patch(row._id, next);
+    else await ctx.db.insert("mcpSessions", { sessionId, ...next });
+    for (const old of await ctx.db.query("mcpSessions").order("asc").take(20))
+      if (old.at < Date.now() - 3 * 86400_000) await ctx.db.delete(old._id);
+    return { rules, update: upd };
+  },
+});

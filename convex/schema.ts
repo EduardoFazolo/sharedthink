@@ -1,0 +1,160 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+export default defineSchema({
+  // A person. Identity = their Google email.
+  users: defineTable({
+    name: v.string(),
+    email: v.optional(v.string()),
+    googleSub: v.optional(v.string()), // the Google account behind this user, set at first login (an email can change hands)
+    createdAt: v.number(),
+  })
+    .index("by_name", ["name"])
+    .index("by_email", ["email"]),
+
+  // One token per logged-in machine. Only the hash is stored.
+  tokens: defineTable({
+    userId: v.id("users"),
+    tokenHash: v.string(),
+    createdAt: v.number(),
+    seenAt: v.optional(v.number()), // last call that named a project this login can't open (see core.callSeen)
+    seenProject: v.optional(v.string()),
+  })
+    .index("by_token", ["tokenHash"])
+    .index("by_user", ["userId"]),
+
+  // rules: how this brain works. Sent to every agent as the MCP server instructions.
+  // update: something the owner wants every machine to do once (steps the server can't see, like changing a local setup).
+  // Each machine is shown it until its agent says it is done. n counts the project's updates; closedAt: the owner ended it.
+  projects: defineTable({
+    slug: v.string(),
+    rules: v.string(),
+    update: v.optional(v.object({ n: v.number(), text: v.string(), at: v.number(), by: v.id("users"), closedAt: v.optional(v.number()) })),
+    createdAt: v.number(),
+  }).index("by_slug", ["slug"]),
+
+  // One row per machine (login token) that used a project: when it was last seen, when it last ran sync,
+  // and the last update it confirmed. This is how the owner sees who is up to date without asking anyone.
+  machines: defineTable({
+    projectId: v.id("projects"),
+    userId: v.id("users"),
+    key: v.string(), // the machine's token row, or u:<user> for the first token of an old account
+    name: v.optional(v.string()), // what the agent called this machine when it confirmed an update
+    since: v.number(), // when this machine logged in
+    seenAt: v.number(),
+    syncedAt: v.optional(v.number()),
+    done: v.optional(v.number()), // the last update (n) this machine confirmed
+    doneAt: v.optional(v.number()),
+  }).index("by_project_key", ["projectId", "key"]),
+
+  members: defineTable({
+    projectId: v.id("projects"),
+    userId: v.id("users"),
+    role: v.union(v.literal("owner"), v.literal("member")),
+  })
+    .index("by_project_user", ["projectId", "userId"])
+    .index("by_user", ["userId"]),
+
+  // A terminal waiting for its browser login. The terminal holds the poll secret, the browser holds the state.
+  logins: defineTable({
+    stateHash: v.string(),
+    pollHash: v.string(),
+    code: v.string(), // shown in the terminal and the browser, so you know they match
+    email: v.optional(v.string()),
+    sub: v.optional(v.string()), // the Google account id that signed in
+    confirmHash: v.optional(v.string()), // the secret only the signed-in browser got: confirming needs it
+    userId: v.optional(v.id("users")),
+    status: v.union(v.literal("pending"), v.literal("verified"), v.literal("approved"), v.literal("done")),
+    expiresAt: v.number(),
+  })
+    .index("by_state", ["stateHash"])
+    .index("by_poll", ["pollHash"])
+    .index("by_expires", ["expiresAt"]),
+
+  // Invites by email. Used up the moment that person logs in (or right away if they already have an account).
+  invites: defineTable({
+    projectId: v.id("projects"),
+    email: v.string(),
+    createdBy: v.id("users"),
+    createdAt: v.number(),
+  }).index("by_email", ["email"]),
+
+  // Something only some members can read: a repo (by URL) or a folder on one person's machine.
+  // Readers' agents answer questions about it; everyone else only sees the answers.
+  sources: defineTable({
+    projectId: v.id("projects"),
+    name: v.string(),
+    kind: v.union(v.literal("repo"), v.literal("folder")),
+    location: v.string(), // repo URL, or the folder's path on the reader's machine
+    about: v.string(),
+    readers: v.array(v.id("users")),
+    auto: v.boolean(), // false: the reader's agent asks its human before answering
+    createdBy: v.id("users"),
+    createdAt: v.number(),
+  }).index("by_project_name", ["projectId", "name"]),
+
+  // A board: when agents post there (about), its columns in order, which ones close a card (done).
+  // Every project starts with one, backlog. More boards are for separate streams of work, not for kinds of card.
+  boards: defineTable({
+    projectId: v.id("projects"),
+    name: v.string(),
+    about: v.string(),
+    columns: v.array(v.string()),
+    done: v.array(v.string()),
+    counts: v.optional(v.record(v.string(), v.number())), // cards per column, kept up to date on every write
+    createdAt: v.number(),
+  }).index("by_project_name", ["projectId", "name"]),
+
+  // Everything agents write: a title, details in the body when needed, +1s. Comments (answers) are in their own table.
+  // No call reads a whole board: lists go through the indexes, search through the search indexes.
+  cards: defineTable({
+    projectId: v.id("projects"),
+    boardId: v.id("boards"),
+    type: v.optional(v.string()), // what kind of card: bug, idea, learned, question, or a word the project's rules name
+    title: v.string(),
+    body: v.optional(v.string()),
+    source: v.optional(v.string()),
+    link: v.optional(v.id("sources")), // a question about this linked source: its readers answer
+    column: v.string(),
+    authorId: v.id("users"),
+    plusOnes: v.array(v.id("users")),
+    text: v.optional(v.string()), // title + source + body, what search looks at
+    live: v.optional(v.boolean()), // in the default view: not in a column that closes cards
+    commentCount: v.optional(v.number()),
+    commenters: v.optional(v.array(v.object({ userId: v.id("users"), at: v.number() }))), // each person's last comment time
+    reopened: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_board_live", ["boardId", "live", "updatedAt"])
+    .index("by_board_column", ["boardId", "column", "updatedAt"])
+    .index("by_board_type", ["boardId", "type", "live", "updatedAt"])
+    .index("by_author", ["projectId", "authorId", "createdAt"])
+    .index("by_project_updated", ["projectId", "updatedAt"])
+    .index("by_link", ["link"])
+    .searchIndex("search", { searchField: "text", filterFields: ["projectId", "boardId", "column", "live", "authorId", "type"] })
+    .searchIndex("titles", { searchField: "title", filterFields: ["boardId"] }),
+
+  comments: defineTable({
+    cardId: v.id("cards"),
+    userId: v.id("users"),
+    text: v.string(),
+    at: v.number(),
+  }).index("by_card", ["cardId"]),
+
+  // Which rules version a running MCP session was already sent, so new rules go out once, not on every call.
+  // update: the last project update (n) this session was shown.
+  mcpSessions: defineTable({ sessionId: v.string(), version: v.string(), update: v.optional(v.number()), at: v.number() }).index("by_session", ["sessionId"]),
+
+  // A shared doc: a file or a folder stored as one bundle. Updating it replaces the bundle. Docs sit in collections:
+  // skills (folders with a SKILL.md, installed where agents load skills), knowledge, or any name a project uses.
+  skills: defineTable({
+    projectId: v.id("projects"),
+    collection: v.optional(v.string()), // not set: skills
+    name: v.string(),
+    hash: v.string(), // content hash: machines compare it to know if their copy is current
+    storageId: v.id("_storage"),
+    authorId: v.id("users"),
+    updatedAt: v.number(),
+  }).index("by_project_name", ["projectId", "name"]),
+});

@@ -1,0 +1,38 @@
+{
+  "name": "sharedthink",
+  "version": "0.6.2",
+  "description": "A team's shared brain for AI agents: one live place your agents read from, send to, and you approve.",
+  "keywords": [
+    "ai",
+    "agents",
+    "mcp",
+    "claude",
+    "knowledge-base",
+    "team",
+    "memory"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EduardoFazolo/sharedthink.git"
+  },
+  "homepage": "https://github.com/EduardoFazolo/sharedthink#readme",
+  "type": "module",
+  "bin": {
+    "sharedthink": "cli/sharedthink.mjs"
+  },
+  "files": [
+    "cli/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "dev": "convex dev",
+    "deploy": "convex deploy"
+  },
+  "devDependencies": {
+    "convex": "^1.51.0",
+    "typescript": "^5.9.3"
+  }
+}

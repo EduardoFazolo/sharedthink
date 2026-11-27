@@ -1,0 +1,456 @@
+#!/usr/bin/env node
+// sharedthink CLI: a team's shared brain for agents. Zero dependencies.
+import { execSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const HOME = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthink");
+const CONFIG = path.join(HOME, "config.json");
+const LINK_FILE = ".sharedthink.json";
+
+const readJson = (f, d = null) => {
+  try {
+    return JSON.parse(fs.readFileSync(f, "utf8"));
+  } catch {
+    return d;
+  }
+};
+const writeJson = (f, data, mode) => {
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify(data, null, 2) + "\n", mode ? { mode } : undefined);
+  if (mode) fs.chmodSync(f, mode); // an existing file keeps its old mode otherwise
+};
+const die = (msg, code = 1) => {
+  process.stderr.write(`sharedthink: ${msg}\n`);
+  process.exit(code);
+};
+
+let rootCache;
+function repoRoot() {
+  try {
+    rootCache ??= execSync("git rev-parse --show-toplevel", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  } catch {
+    rootCache = process.cwd();
+  }
+  return rootCache;
+}
+function linkedProject() {
+  let dir = process.cwd();
+  while (true) {
+    const p = readJson(path.join(dir, LINK_FILE))?.project;
+    if (p) return p;
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+function project(explicit) {
+  const p = explicit || linkedProject();
+  if (!p) die(`no project: pass one, or run 'sharedthink init <project>' in the repo`);
+  return p;
+}
+// The sharedthink server: given once at login (--url), then saved. SHAREDTHINK_URL overrides it.
+// Each login is saved for its own server only, so a token is never sent to a different server.
+const norm = (u) => (u || "").trim().replace(/\/+$/, "");
+// A repo stays with the server it was linked to (init), so its files never go to another server you logged in to later.
+const repoServer = () => norm(readJson(CONFIG)?.repos?.[repoRoot()]);
+const savedUrl = () => norm(process.env.SHAREDTHINK_URL || repoServer() || readJson(CONFIG)?.url);
+function serverUrl() {
+  const u = savedUrl() || die("no server yet: run 'sharedthink login --url <your sharedthink server>' (the invite or your admin has the address)");
+  let h;
+  try { h = new URL(u); } catch { die(`not a server address: ${u}`); }
+  if (h.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(h.hostname)) die(`the server address must start with https:// (${u})`);
+  return u;
+}
+// Config: { url: current server, servers: { <url>: { token, email } } }. Older configs had one { url, token, email }.
+function loginFor(url) {
+  const c = readJson(CONFIG) || {};
+  return c.servers?.[url] || (c.token && norm(c.url) === url ? { token: c.token, email: c.email } : null);
+}
+const token = () => process.env.SHAREDTHINK_TOKEN || loginFor(serverUrl())?.token;
+function needToken() {
+  const t = token();
+  if (!t) die(`not logged in to ${serverUrl()}: run 'sharedthink login --url ${serverUrl()}'`);
+  return t;
+}
+
+async function api(op, body = {}, { auth = true } = {}) {
+  const t = auth ? needToken() : null; // logging in never sends a saved token
+  const res = await fetch(`${serverUrl()}/api/${op}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) die(data?.error ? `${data.error.code}: ${data.error.message}` : `HTTP ${res.status}`);
+  return data;
+}
+
+function parseArgs(argv) {
+  const flags = {};
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) flags[k] = true;
+      else flags[k] = argv[++i];
+    } else pos.push(a);
+  }
+  return { flags, pos };
+}
+
+const TOKEN = /^(st|lb)_[0-9a-f]{64}$/;
+function saveLogin(t, email) {
+  if (!TOKEN.test(String(t))) die("the server sent something that isn't a sharedthink token: not saved");
+  const c = readJson(CONFIG) || {};
+  const servers = { ...(c.servers || {}) };
+  if (c.token && c.url && !servers[norm(c.url)]) servers[norm(c.url)] = { token: c.token, ...(c.email ? { email: c.email } : {}) };
+  const url = serverUrl();
+  servers[url] = { token: t, ...(email ? { email } : {}) };
+  writeJson(CONFIG, { ...c, token: undefined, email: undefined, url, servers }, 0o600);
+}
+function bindRepo(root) {
+  const c = readJson(CONFIG) || {};
+  if (norm(c.repos?.[root]) === serverUrl()) return;
+  writeJson(CONFIG, { ...c, repos: { ...(c.repos || {}), [root]: serverUrl() } }, 0o600);
+}
+
+// On Windows `claude` is a .cmd shim, which only runs through the shell.
+// Nothing the shell would read as a command ever reaches it: such args aren't run (the caller prints the manual step).
+function claude(args, opts) {
+  if (process.platform !== "win32") return spawnSync("claude", args, opts);
+  if (args.some((a) => /["%!^&|<>`$\r\n]/.test(a))) return { status: 1 };
+  return spawnSync("claude " + args.map((a) => `"${a}"`).join(" "), { ...opts, shell: true });
+}
+
+function openBrowser(url) {
+  const [cmd, args] =
+    process.platform === "darwin" ? ["open", [url]]
+    : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+    : ["xdg-open", [url]];
+  try {
+    spawnSync(cmd, args, { stdio: "ignore" });
+  } catch {}
+}
+
+// Adds the MCP server for this repo only (local scope). The token lives in Claude's local config, never in the repo.
+function addMcp(root, slug) {
+  const url = `${serverUrl()}/mcp?project=${encodeURIComponent(slug)}`;
+  claude(["mcp", "remove", "--scope", "local", "sharedthink"], { cwd: root, stdio: "ignore" });
+  const r = claude(
+    ["mcp", "add", "--transport", "http", "--scope", "local", "sharedthink", url, "--header", `Authorization: Bearer ${needToken()}`],
+    { cwd: root, stdio: "pipe" },
+  );
+  if (r.status === 0) console.log(`added MCP server 'sharedthink' for this repo -> ${url}`);
+  else
+    console.log(
+      `could not add the MCP server automatically. In ${root} run:\n  claude mcp add --transport http --scope local sharedthink ${url} --header "Authorization: Bearer <your token>"`,
+    );
+}
+
+// ---------- docs: stored in the brain, written as plain files. Skills go where Claude and Codex load them ----------
+
+const SKIP = new Set([".git", "node_modules", ".DS_Store"]);
+const fileEntry = (full, rel) => ({ path: rel, data: fs.readFileSync(full).toString("base64"), exec: (fs.statSync(full).mode & 0o111) !== 0 });
+
+function readSkillDir(dir) {
+  const files = [];
+  const walk = (rel) => {
+    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      if (SKIP.has(e.name)) continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(r);
+      else if (e.isFile()) files.push(fileEntry(path.join(dir, r), r));
+    }
+  };
+  walk("");
+  return files;
+}
+
+// The only places sync ever writes, whatever the server says: the two skill folders, and .sharedthink/<collection>/.
+// A doc name and a collection are each one plain folder or file name.
+const ALLOWED_DIRS = [".claude/skills", ".agents/skills"];
+const DOCS_DIR = ".sharedthink";
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const safeName = (n) => SAFE_NAME.test(n) && !n.includes("..");
+const safeCollection = (c) => /^[a-z][a-z0-9-]{0,29}$/.test(c) && c !== "skills";
+const safeDir = (d) => ALLOWED_DIRS.includes(d) || (d.startsWith(DOCS_DIR + "/") && safeCollection(d.slice(DOCS_DIR.length + 1)));
+
+// A doc that is one file named like the doc is written as that file; anything else as a folder.
+const oneFile = (name, files) => files.length === 1 && files[0].path === name;
+
+function writeDoc(target, name, files) {
+  if (!oneFile(name, files))
+    for (const f of files) {
+      const to = path.resolve(target, f.path);
+      if (!to.startsWith(path.resolve(target) + path.sep)) die(`refusing file outside the folder: ${f.path}`);
+    }
+  fs.rmSync(target, { recursive: true, force: true });
+  if (oneFile(name, files)) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    return fs.writeFileSync(target, Buffer.from(files[0].data, "base64"));
+  }
+  for (const f of files) {
+    const to = path.resolve(target, f.path);
+    if (!to.startsWith(path.resolve(target) + path.sep)) die(`refusing file outside the folder: ${f.path}`);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, Buffer.from(f.data, "base64"), f.exec ? { mode: 0o755 } : undefined);
+  }
+}
+
+// Synced docs are not the repo's files: keep them out of git status without touching the repo's own .gitignore.
+function hideFromGit(root) {
+  try {
+    const rel = execSync("git rev-parse --git-path info/exclude", { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    const file = path.resolve(root, rel);
+    const have = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    if (have.split(/\r?\n/).includes(`${DOCS_DIR}/`)) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${have}${have && !have.endsWith("\n") ? "\n" : ""}${DOCS_DIR}/\n`);
+  } catch {}
+}
+
+// Which files and folders sharedthink wrote in this repo, and at which version. What it didn't write is never touched.
+// Skills and docs are tracked in separate files: CLI versions before docs rewrite the skills one and drop what they don't know.
+// One per server, repo and project. Older versions had no server in the key: that file is still read until this one exists.
+const manifestFile = (root, slug, kind = "skills") =>
+  path.join(HOME, kind, createHash("sha256").update(`${serverUrl()}\0${root}\0${slug}`).digest("hex").slice(0, 16) + ".json");
+const legacyManifest = (root, slug, kind) =>
+  path.join(HOME, kind, createHash("sha256").update(`${root}\0${slug}`).digest("hex").slice(0, 16) + ".json");
+const readManifest = (root, slug, kind = "skills") => {
+  const f = manifestFile(root, slug, kind);
+  return fs.existsSync(f) ? readJson(f, {}) : readJson(legacyManifest(root, slug, kind), {});
+};
+
+// Sync only writes inside the repo: no folder on the way may lead somewhere else (a symlink or junction).
+function insideRepo(root, target) {
+  const real = fs.realpathSync(root);
+  let p = path.dirname(target);
+  while (!fs.existsSync(p)) p = path.dirname(p);
+  const r = fs.realpathSync(p);
+  if (r !== real && !r.startsWith(real + path.sep)) return false;
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) return false;
+  } catch {}
+  return true;
+}
+
+// What a synced file or folder looks like now, to tell whether someone edited it here since sync wrote it.
+function signature(target) {
+  const h = createHash("sha256");
+  const walk = (p, rel) => {
+    const st = fs.lstatSync(p);
+    if (st.isDirectory()) for (const n of fs.readdirSync(p).sort()) walk(path.join(p, n), `${rel}/${n}`);
+    else if (st.isFile()) h.update(`${rel}\0`).update(fs.readFileSync(p)).update("\0");
+  };
+  try {
+    walk(target, "");
+  } catch {
+    return null;
+  }
+  return h.digest("hex").slice(0, 16);
+}
+
+async function syncSkills(slug, { quiet = false } = {}) {
+  const root = repoRoot();
+  bindRepo(root);
+  const mans = { skills: readManifest(root, slug), docs: readManifest(root, slug, "docs") };
+  const sigs = readJson(manifestFile(root, slug, "sigs"), {});
+  // A synced file someone changed here is kept: their edit isn't lost to a teammate's update or removal.
+  const edited = (key, target) => sigs[key] && fs.existsSync(target) && signature(target) !== sigs[key];
+  const manOf = (d) => (ALLOWED_DIRS.includes(d) ? mans.skills : mans.docs);
+  const res = await api("sync", { project: slug });
+  // Every doc with every place it goes: a skill into each skill folder, any other doc into .sharedthink/<collection>/.
+  const wanted = [];
+  for (const k of res.skills ?? []) {
+    if (!safeName(k.name)) console.log(`skipped skill with an unsafe name: ${JSON.stringify(k.name)}`);
+    else wanted.push({ ...k, collection: "skills", dirs: res.dirs.filter((d) => ALLOWED_DIRS.includes(d)) });
+  }
+  for (const k of res.docs ?? []) {
+    if (!safeName(k.name) || !safeCollection(k.collection)) console.log(`skipped doc with an unsafe name: ${JSON.stringify(`${k.collection}/${k.name}`)}`);
+    else wanted.push({ ...k, dirs: [`${DOCS_DIR}/${k.collection}`] });
+  }
+  if (wanted.some((k) => k.collection !== "skills")) hideFromGit(root);
+  const done = [];
+  const keep = new Set();
+  for (const k of wanted) {
+    let files;
+    for (const d of k.dirs) {
+      const key = `${d}/${k.name}`;
+      keep.add(key);
+      const target = path.join(root, d, k.name);
+      const exists = fs.existsSync(target);
+      const man = manOf(d);
+      if (exists && man[key] === k.hash) continue;
+      if (exists && !(key in man)) {
+        console.log(`skipped ${key}: the repo already has its own with that name`);
+        continue;
+      }
+      if (!insideRepo(root, target)) {
+        console.log(`skipped ${key}: a folder on the way leads outside this repo (symlink)`);
+        continue;
+      }
+      if (edited(key, target)) {
+        console.log(`kept ${key}: changed here since the last sync, so the new version wasn't written. Share your change with 'add', or delete it and sync again.`);
+        continue;
+      }
+      files ??= (await api("skill/get", { project: slug, name: k.name, collection: k.collection })).files;
+      writeDoc(target, k.name, files);
+      man[key] = k.hash;
+      sigs[key] = signature(target);
+      done.push(`${exists ? "updated" : "installed"} ${key}`);
+    }
+  }
+  for (const man of [mans.skills, mans.docs])
+    for (const key of Object.keys(man)) {
+      const [d, n] = [key.slice(0, key.lastIndexOf("/")), key.slice(key.lastIndexOf("/") + 1)];
+      if (!safeDir(d) || !safeName(n) || manOf(d) !== man) {
+        delete man[key];
+        continue;
+      }
+      if (keep.has(key)) continue;
+      const target = path.join(root, key);
+      if (!insideRepo(root, target) || edited(key, target)) {
+        console.log(`kept ${key}: removed from the project, but it was changed here (or leads outside the repo). Delete it yourself if you don't need it.`);
+      } else {
+        fs.rmSync(target, { recursive: true, force: true });
+        done.push(`removed ${key}`);
+      }
+      delete man[key];
+      delete sigs[key];
+    }
+  writeJson(manifestFile(root, slug), mans.skills);
+  if (Object.keys(mans.docs).length || fs.existsSync(manifestFile(root, slug, "docs"))) writeJson(manifestFile(root, slug, "docs"), mans.docs);
+  writeJson(manifestFile(root, slug, "sigs"), sigs);
+  for (const l of done) console.log(l);
+  if (done.some((l) => ALLOWED_DIRS.some((d) => l.includes(` ${d}/`)))) console.log("new or updated skills load in the next session.");
+  else if (!done.length && !quiet) console.log(`up to date (${wanted.length})`);
+}
+
+// Upload a file or a folder as a doc. A folder with SKILL.md is a skill; anything else goes to knowledge unless --to says otherwise.
+// A file that already sits in .sharedthink/<collection>/ goes back to that collection.
+async function addDoc(slug, arg, flags) {
+  const src = path.resolve(arg);
+  if (!fs.existsSync(src)) die(`${src} does not exist`);
+  const root = repoRoot();
+  const isDir = fs.statSync(src).isDirectory();
+  const under = path.relative(path.join(root, DOCS_DIR), src).split(path.sep);
+  const here = under.length === 2 && safeCollection(under[0]) ? under[0] : null;
+  const collection =
+    typeof flags.to === "string" ? flags.to.trim().toLowerCase() : here ?? (isDir && fs.existsSync(path.join(src, "SKILL.md")) ? "skills" : "knowledge");
+  if (collection !== "skills" && !safeCollection(collection)) die(`collection '${collection}': lowercase letters, digits, dashes`);
+  if (collection === "skills" && !(isDir && fs.existsSync(path.join(src, "SKILL.md")))) die(`${src} is not a skill folder (no SKILL.md). For a plain doc: --to knowledge`);
+  const name = typeof flags.name === "string" ? flags.name : path.basename(src);
+  if (!safeName(name)) die(`name '${name}': letters, digits, dots, dashes, underscores (use --name)`);
+  const files = isDir ? readSkillDir(src) : [fileEntry(src, name)];
+  if (!files.length) die(`${src} is empty`);
+  const r = await api("skill/put", { project: slug, name, collection, files });
+  console.log(`${collection}/${name} ${r.status} in '${slug}' (${r.hash}). Others get it on their next sync.`);
+  // If the source already sits where sync would write it, sharedthink now manages it.
+  bindRepo(root);
+  const mf = manifestFile(root, slug, collection === "skills" ? "skills" : "docs");
+  const man = readManifest(root, slug, collection === "skills" ? "skills" : "docs");
+  for (const rel of collection === "skills" ? ALLOWED_DIRS : [`${DOCS_DIR}/${collection}`])
+    if (path.resolve(root, rel, name) === src) man[`${rel}/${name}`] = r.hash;
+  writeJson(mf, man);
+  await syncSkills(slug, { quiet: true });
+}
+
+const commands = {
+  // Log in with Google in the browser. Same account on every machine, nothing to copy.
+  async login({ flags }) {
+    if (flags.url) process.env.SHAREDTHINK_URL = flags.url;
+    if (flags.token) {
+      saveLogin(flags.token);
+      return console.log(`saved ${CONFIG}`);
+    }
+    const r = await api("login/start", {}, { auth: false });
+    // Only ever open Google's sign-in page, whatever the server sent.
+    let goog;
+    try { goog = new URL(r.url); } catch {}
+    if (goog?.origin !== "https://accounts.google.com") die(`the server sent a login link that isn't Google's sign-in: ${String(r.url).slice(0, 100)}`);
+    const how = flags["no-browser"] ? "open this link to log in with Google" : "opening your browser to log in with Google. If it doesn't open, go to";
+    console.log(`${how}:\n\n  ${r.url}\n\ncode: ${r.code}  (the browser shows it too: check they match)\nwaiting...`);
+    if (!flags["no-browser"]) openBrowser(r.url);
+    const until = Date.now() + 10 * 60_000;
+    while (Date.now() < until) {
+      await new Promise((ok) => setTimeout(ok, 2000));
+      const p = await api("login/poll", { secret: r.secret }, { auth: false });
+      if (p.status === "approved") {
+        saveLogin(p.token, p.email);
+        return console.log(`logged in as ${p.email}. Next: in a repo, run 'sharedthink init <project>'`);
+      }
+    }
+    die("login expired: run 'sharedthink login' again");
+  },
+
+  // Links this repo: .sharedthink.json (safe to commit) + MCP server in local scope.
+  // A project that doesn't exist yet is created, and you own it.
+  async init({ pos, flags }) {
+    const slug = pos[0] || linkedProject();
+    if (!slug) die("usage: sharedthink init <project>");
+    // init links the repo to the server you're logged in to now (this moves a repo linked to another server).
+    if (!process.env.SHAREDTHINK_URL && readJson(CONFIG)?.url) process.env.SHAREDTHINK_URL = readJson(CONFIG).url;
+    const t = needToken();
+    const res = await fetch(`${serverUrl()}/api/rules`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${t}` },
+      body: JSON.stringify({ project: slug }),
+    });
+    if (res.status === 404) {
+      const r = await api("create", { project: slug });
+      console.log(`created '${r.project}', you own it`);
+    } else if (res.status === 403) {
+      const who = loginFor(serverUrl())?.email;
+      die(`you${who ? ` (${who})` : ""} are not in '${slug}' yet. Ask its owner to invite ${who || "your Google email"}.`);
+    } else if (!res.ok) die(`HTTP ${res.status}`);
+    const root = repoRoot();
+    const link = path.join(root, LINK_FILE);
+    if (fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink()) die(`${link} is a symlink: not writing through it`);
+    writeJson(link, { project: slug });
+    bindRepo(root);
+    console.log(`wrote ${path.join(root, LINK_FILE)}`);
+    if (!flags["no-mcp"]) addMcp(root, slug);
+    await syncSkills(slug, { quiet: true });
+    console.log("restart your agent in this repo. Everything else (invite, link, rules, questions...) is done by asking it.");
+  },
+
+  // Install or update this project's shared skills and docs in this repo.
+  async sync({ flags }) {
+    await syncSkills(project(flags.project));
+  },
+
+  // Share a file or a folder: a skill, a knowledge doc, or a doc in any collection. Removing one is done through the agent.
+  async add({ pos, flags }) {
+    if (!pos[0]) die("usage: sharedthink add <file or folder> [--to <collection>] [--name <name>]");
+    await addDoc(project(flags.project), pos[0], flags);
+  },
+
+  // The older way to say `add <folder> --to skills`.
+  async skill({ pos, flags }) {
+    const [sub, arg] = pos;
+    if (sub !== "add" || !arg) die("usage: sharedthink skill add <folder> [--name <name>]");
+    await addDoc(project(flags.project), arg, { ...flags, to: "skills" });
+  },
+};
+
+const [cmd, ...rest] = process.argv.slice(2);
+if (!cmd || !commands[cmd]) {
+  console.log(`sharedthink: a team's shared brain for agents
+
+  login --url <server> [--no-browser]   log in with Google (once per machine; --url only the first time)
+  init <project>              link this repo to a project (creates it if new) + MCP for this repo only
+  sync                        install or update the project's shared skills and docs in this repo
+  add <file or folder>        share it with the project: a folder with SKILL.md is a skill,
+                              anything else is a knowledge doc (--to <collection> for another one)
+
+  Everything else is done by asking your agent: boards, cards, questions, invite, link, rules, members...
+
+  server: ${savedUrl() || "not set: sharedthink login --url <server>"}  (override with SHAREDTHINK_URL)`);
+  process.exit(cmd ? 1 : 0);
+}
+commands[cmd](parseArgs(rest)).catch((e) => die(e.message));
