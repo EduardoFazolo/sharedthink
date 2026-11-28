@@ -703,6 +703,7 @@ function askCode(filename, size, noBrowser) {
     const done = (v) => {
       clearTimeout(timer);
       server.close();
+      setTimeout(() => server.closeAllConnections(), 200); // a browser keeps its connection open: without this the command never exits
       resolve(v);
     };
     const server = http.createServer((req, res) => {
