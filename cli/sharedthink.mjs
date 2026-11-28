@@ -447,9 +447,11 @@ const commands = {
       body: JSON.stringify({ project: slug }),
       signal: AbortSignal.timeout(30_000),
     });
+    let finalSlug = slug;
     if (res.status === 404) {
       const r = await api("create", { project: slug });
-      console.log(`created '${r.project}', you own it`);
+      finalSlug = r.project;
+      console.log(`created '${finalSlug}', you own it`);
     } else if (res.status === 403) {
       const who = loginFor(serverUrl())?.email;
       die(`you${who ? ` (${who})` : ""} are not in '${slug}' yet. Ask its owner to invite ${who || "your Google email"}.`);
@@ -457,11 +459,11 @@ const commands = {
     const root = repoRoot();
     const link = path.join(root, LINK_FILE);
     if (fs.existsSync(link) && fs.lstatSync(link).isSymbolicLink()) die(`${link} is a symlink: not writing through it`);
-    writeJson(link, { project: slug });
+    writeJson(link, { project: finalSlug });
     bindRepo(root);
     console.log(`wrote ${path.join(root, LINK_FILE)}`);
-    if (!flags["no-mcp"]) addMcp(root, slug);
-    await syncSkills(slug, { quiet: true });
+    if (!flags["no-mcp"]) addMcp(root, finalSlug);
+    await syncSkills(finalSlug, { quiet: true });
     console.log("restart your agent in this repo. Everything else (invite, link, rules, questions...) is done by asking it.");
   },
 
@@ -515,6 +517,60 @@ const commands = {
     console.log(`logged out of ${url}. Also remove the MCP entry in linked repos if needed: claude mcp remove --scope local sharedthink`);
   },
 
+  // Show your account, handle, orgs, and projects.
+  async whoami() {
+    const r = await api("whoami", {});
+    console.log(`${r.email}${r.handle ? ` (@${r.handle})` : ""}`);
+    if (r.orgs.length) console.log(`orgs: ${r.orgs.map((o) => `${o.slug} (${o.role})`).join(", ")}`);
+    if (r.projects.length) console.log(`projects:\n${r.projects.map((p) => `  ${p.role.padEnd(10)} ${p.slug}`).join("\n")}`);
+    else console.log("projects: none yet");
+  },
+
+  // List projects your account belongs to.
+  async projects() {
+    const r = await api("whoami", {});
+    if (!r.projects.length) return console.log("no projects yet");
+    for (const p of r.projects) console.log(`${p.role.padEnd(10)} ${p.slug}`);
+  },
+
+  // Claim or change your personal handle (<handle>/<project>).
+  async handle({ pos }) {
+    if (!pos[0]) die("usage: sharedthink handle <name>");
+    const r = await api("handle/set", { handle: pos[0] });
+    console.log(`handle set to @${r.handle} (your personal projects: ${r.handle}/<name>)`);
+  },
+
+  // Manage organizations: create, list, info, add, rm.
+  async org({ pos, flags }) {
+    const [sub, org, email] = pos;
+    if (sub === "list" || !sub) {
+      const r = await api("whoami", {});
+      if (!r.orgs.length) return console.log("no orgs yet (create one: sharedthink org create <name>)");
+      for (const o of r.orgs) console.log(`${o.role.padEnd(8)} ${o.slug}`);
+      return;
+    }
+    if (sub === "create" && org) {
+      const r = await api("org/create", { org });
+      return console.log(`created org '${r.org}' (you are ${r.role}). Create projects under it with 'sharedthink init ${r.org}/<name>'.`);
+    }
+    if (sub === "info" && org) {
+      const r = await api("org/info", { org });
+      console.log(`org: ${r.org}`);
+      console.log(`members:\n${r.members.map((m) => `  ${m.role.padEnd(8)} ${m.email}${m.handle ? ` (@${m.handle})` : ""}`).join("\n")}`);
+      console.log(r.projects.length ? `projects:\n${r.projects.map((p) => `  ${p}`).join("\n")}` : "projects: none");
+      return;
+    }
+    if (sub === "add" && org && email) {
+      const r = await api("org/add", { org, email, role: flags.owner ? "owner" : "member" });
+      return console.log(`${r.status} ${r.email} in org '${r.org}' as ${r.role}`);
+    }
+    if ((sub === "rm" || sub === "remove") && org && email) {
+      const r = await api("org/rm", { org, email });
+      return console.log(`removed ${r.removed} from org '${r.org}'`);
+    }
+    die("usage: sharedthink org <list | create <org> | info <org> | add <org> <email> [--owner] | rm <org> <email>>");
+  },
+
   // Replace this machine's token on the server (the old token stops working immediately).
   async rotate({ flags }) {
     if (process.env.SHAREDTHINK_TOKEN)
@@ -532,9 +588,13 @@ if (!cmd || !commands[cmd]) {
   console.log(`sharedthink: a team's shared brain for agents
 
   login --url <server> [--no-browser]   log in with Google (once per machine; --url only the first time)
+  whoami                                show your account, handle, orgs, and projects
+  projects                              list projects your account belongs to
+  handle <name>                         claim or change your personal handle (<handle>/<project>)
+  org <list|create|info|add|rm>         manage organizations (<org>/<project>)
   logout [--url <server>]               revoke this machine's token and remove it locally
   rotate [--url <server>]               replace this machine's token immediately
-  init <project>                        link this repo to a project (creates it if new) + MCP for this repo only
+  init <project>                        link this repo to a project (creates <handle>/<name> or <org>/<name> if new)
   sync                                  install or update the project's shared skills and docs in this repo
   add <file or folder>                  share it with the project (owner/maintainer): a folder with SKILL.md is a skill,
                                         anything else is a knowledge doc (--to <collection> for another one)

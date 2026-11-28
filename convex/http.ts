@@ -55,6 +55,28 @@ function need(tokenHash: string | undefined): string {
 type Op = (ctx: ActionCtx, tokenHash: string | undefined, body: any) => Promise<any>;
 
 const ops: Record<string, Op> = {
+  whoami: (ctx, t) => ctx.runQuery(internal.core.whoami, { tokenHash: need(t) }),
+
+  "handle/set": (ctx, t, b) => ctx.runMutation(internal.core.setHandle, { tokenHash: need(t), handle: String(b.handle ?? "") }),
+
+  "org/create": (ctx, t, b) => ctx.runMutation(internal.core.createOrg, { tokenHash: need(t), slug: String(b.org ?? "") }),
+
+  "org/info": (ctx, t, b) => ctx.runQuery(internal.core.listOrg, { tokenHash: need(t), org: String(b.org ?? "") }),
+
+  "org/add": (ctx, t, b) => {
+    const role = b.role === undefined ? undefined : b.role === "owner" || b.role === "member" ? b.role : null;
+    if (role === null) throw new ConvexError({ code: "bad_request", message: "role must be 'owner' or 'member'" });
+    return ctx.runMutation(internal.core.orgAddMember, {
+      tokenHash: need(t),
+      org: String(b.org ?? ""),
+      email: String(b.email ?? ""),
+      role,
+    });
+  },
+
+  "org/rm": (ctx, t, b) =>
+    ctx.runMutation(internal.core.orgRemoveMember, { tokenHash: need(t), org: String(b.org ?? ""), email: String(b.email ?? "") }),
+
   create: (ctx, t, b) => ctx.runMutation(internal.core.createProject, { tokenHash: need(t), slug: String(b.project ?? "") }),
 
   invite: (ctx, t, b) =>

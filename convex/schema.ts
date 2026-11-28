@@ -6,12 +6,29 @@ export default defineSchema({
   users: defineTable({
     name: v.string(),
     email: v.optional(v.string()),
+    handle: v.optional(v.string()), // personal namespace (like a GitHub username): owns <handle>/*
     googleSub: v.optional(v.string()), // the Google account behind this user, set at first login (an email can change hands)
     disabled: v.optional(v.boolean()), // set by admin:revokeUser so the user cannot log back in
     createdAt: v.number(),
   })
     .index("by_name", ["name"])
-    .index("by_email", ["email"]),
+    .index("by_email", ["email"])
+    .index("by_handle", ["handle"]),
+
+  // An organization: owns the <slug>/* project namespace. Shares the same namespace as user handles.
+  orgs: defineTable({
+    slug: v.string(),
+    createdBy: v.id("users"),
+    createdAt: v.number(),
+  }).index("by_slug", ["slug"]),
+
+  orgMembers: defineTable({
+    orgId: v.id("orgs"),
+    userId: v.id("users"),
+    role: v.union(v.literal("owner"), v.literal("member")),
+  })
+    .index("by_org_user", ["orgId", "userId"])
+    .index("by_user", ["userId"]),
 
   // One token per logged-in machine. Only the hash is stored.
   tokens: defineTable({
@@ -29,10 +46,13 @@ export default defineSchema({
   // Each machine is shown it until its agent says it is done. n counts the project's updates; closedAt: the owner ended it.
   projects: defineTable({
     slug: v.string(),
+    orgId: v.optional(v.id("orgs")),
     rules: v.string(),
     update: v.optional(v.object({ n: v.number(), text: v.string(), at: v.number(), by: v.id("users"), closedAt: v.optional(v.number()) })),
     createdAt: v.number(),
-  }).index("by_slug", ["slug"]),
+  })
+    .index("by_slug", ["slug"])
+    .index("by_org", ["orgId"]),
 
   // One row per machine (login token) that used a project: when it was last seen, when it last ran sync,
   // and the last update it confirmed. This is how the owner sees who is up to date without asking anyone.

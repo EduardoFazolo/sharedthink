@@ -100,6 +100,17 @@ export const revokeUser = internalMutation({
         await ctx.db.delete(m._id);
         memberships++;
       }
+      for (const om of await ctx.db.query("orgMembers").withIndex("by_user", (q) => q.eq("userId", u._id)).collect()) {
+        if (om.role === "owner" && nextOwner) {
+          const existingNext = await ctx.db
+            .query("orgMembers")
+            .withIndex("by_org_user", (q) => q.eq("orgId", om.orgId).eq("userId", nextOwner!._id))
+            .unique();
+          if (existingNext) await ctx.db.patch(existingNext._id, { role: "owner" });
+          else await ctx.db.insert("orgMembers", { orgId: om.orgId, userId: nextOwner._id, role: "owner" });
+        }
+        await ctx.db.delete(om._id);
+      }
     }
     let invites = 0;
     for (const inv of await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect()) {
@@ -107,5 +118,45 @@ export const revokeUser = internalMutation({
       invites++;
     }
     return { email, found: !!u, tokens, logins, memberships, transferred, invites };
+  },
+});
+
+// Set a user's handle or attach an existing org/project namespace (for bootstrapping existing deployments).
+export const setupNamespace = internalMutation({
+  args: {
+    email: v.string(),
+    handle: v.optional(v.string()),
+    org: v.optional(v.string()),
+    attachProjects: v.optional(v.array(v.string())),
+  },
+  handler: async (ctx, a) => {
+    const email = a.email.trim().toLowerCase();
+    const u = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique();
+    if (!u) throw new Error(`no user '${email}'`);
+    if (a.handle) {
+      const h = a.handle.trim().toLowerCase();
+      const takenUser = await ctx.db.query("users").withIndex("by_handle", (q) => q.eq("handle", h)).unique();
+      const takenOrg = await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", h)).unique();
+      if ((takenUser && takenUser._id !== u._id) || takenOrg) throw new Error(`namespace '${h}' already taken`);
+      await ctx.db.patch(u._id, { handle: h });
+    }
+    let orgId;
+    if (a.org) {
+      const s = a.org.trim().toLowerCase();
+      let org = await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", s)).unique();
+      if (!org) {
+        const id = await ctx.db.insert("orgs", { slug: s, createdBy: u._id, createdAt: Date.now() });
+        org = (await ctx.db.get(id))!;
+      }
+      orgId = org._id;
+      const om = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", u._id)).unique();
+      if (!om) await ctx.db.insert("orgMembers", { orgId: org._id, userId: u._id, role: "owner" });
+      else if (om.role !== "owner") await ctx.db.patch(om._id, { role: "owner" });
+      for (const slug of a.attachProjects ?? []) {
+        const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", slug)).unique();
+        if (p) await ctx.db.patch(p._id, { orgId: org._id });
+      }
+    }
+    return { email, handle: a.handle ?? u.handle, org: a.org, orgId };
   },
 });

@@ -31,14 +31,14 @@ The server runs no model: it stores, checks access, and serves the project's rul
 The CLI only does what needs the machine. Everything else is MCP, so a server deploy updates every agent at once.
 
 ```sh
-npx -y sharedthink login --url <server>   # Google sign-in, once per machine (--no-browser: just print the link)
-npx -y sharedthink logout                 # revoke this machine's token and remove it locally
-npx -y sharedthink rotate                 # replace this machine's token immediately (re-run init in linked repos)
-cd <repo> && npx -y sharedthink init <project>   # links this repo (admin/owners can create new projects)
-npx -y sharedthink sync               # install or update the project's shared skills and docs in this repo
-npx -y sharedthink add <path>         # share a file or folder (owner/maintainer): a folder with SKILL.md is a skill,
-                                      # anything else is a knowledge doc (--to <collection> for another one)
+npx -y sharedthink login --url <server>          # Google sign-in, once per machine (--no-browser: print the link)
+cd <repo> && npx -y sharedthink init <project>   # links this repo (creates <handle>/<project> if new)
+npx -y sharedthink sync                          # install or update the project's shared skills and docs in this repo
+npx -y sharedthink add <path>                    # share a file or folder (owner/maintainer): SKILL.md folder = skill,
+                                                 # anything else = knowledge doc (--to <collection> for another one)
 ```
+
+Optional account & org commands: `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
 
 `login`: `<server>` is your team's sharedthink server (the invite shows it; after the first login it's saved).
 sharedthink only gets your email. Terminal and browser show the same code: confirm only if they

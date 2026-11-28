@@ -42,8 +42,26 @@ async function userFromToken(ctx: QueryCtx, tokenHash: string) {
   return found.user;
 }
 
+export const HANDLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const HANDLE_RULE = "handle/org: lowercase letters, digits, dashes (max 40)";
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}(\/[a-z0-9][a-z0-9-]{0,39})?$/;
-export const SLUG_RULE = "project name: lowercase letters, digits, dashes, optionally org/name (e.g. acme/web)";
+export const SLUG_RULE = "project name: lowercase letters, digits, dashes, optionally <handle-or-org>/<name> (e.g. acme/web)";
+
+async function namespaceTaken(ctx: QueryCtx, slug: string, ignoreUserId?: Id<"users">) {
+  const u = await ctx.db.query("users").withIndex("by_handle", (q) => q.eq("handle", slug)).unique();
+  if (u && u._id !== ignoreUserId) return true;
+  return !!(await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", slug)).unique());
+}
+
+// Every user gets a personal handle (like a GitHub username) that owns <handle>/*.
+async function ensureHandle(ctx: MutationCtx, user: Doc<"users">): Promise<string> {
+  if (user.handle) return user.handle;
+  const raw = (user.email ? user.email.split("@")[0] : user.name).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "user";
+  let cand = raw;
+  for (let i = 2; await namespaceTaken(ctx, cand, user._id); i++) cand = `${raw.slice(0, 32)}-${i}`;
+  await ctx.db.patch(user._id, { handle: cand });
+  return cand;
+}
 
 async function projectBySlug(ctx: QueryCtx, slug: string) {
   const project = await ctx.db
@@ -81,27 +99,150 @@ function checkText(label: string, value: string, required = true) {
   return t;
 }
 
-// ---------- projects, invites, rules ----------
+// ---------- accounts, orgs, projects, invites, rules ----------
 
+export const whoami = internalQuery({
+  args: { tokenHash: v.string() },
+  handler: async (ctx, { tokenHash }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    const mems = await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", user._id)).collect();
+    const projects = (
+      await Promise.all(
+        mems.map(async (m) => {
+          const p = await ctx.db.get(m.projectId);
+          return p ? { slug: p.slug, role: m.role } : null;
+        }),
+      )
+    )
+      .filter((x): x is NonNullable<typeof x> => !!x)
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+    const omems = await ctx.db.query("orgMembers").withIndex("by_user", (q) => q.eq("userId", user._id)).collect();
+    const orgs = (
+      await Promise.all(
+        omems.map(async (m) => {
+          const o = await ctx.db.get(m.orgId);
+          return o ? { slug: o.slug, role: m.role } : null;
+        }),
+      )
+    )
+      .filter((x): x is NonNullable<typeof x> => !!x)
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+    return { email: user.email ?? user.name, name: user.name, handle: user.handle ?? null, projects, orgs };
+  },
+});
+
+export const setHandle = internalMutation({
+  args: { tokenHash: v.string(), handle: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const h = a.handle.trim().toLowerCase();
+    if (!HANDLE.test(h)) fail("bad_request", HANDLE_RULE);
+    if (await namespaceTaken(ctx, h, user._id)) fail("bad_request", `'${h}' is already taken`);
+    await ctx.db.patch(user._id, { handle: h });
+    return { handle: h };
+  },
+});
+
+export const createOrg = internalMutation({
+  args: { tokenHash: v.string(), slug: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const slug = a.slug.trim().toLowerCase();
+    if (!HANDLE.test(slug)) fail("bad_request", HANDLE_RULE);
+    if (await namespaceTaken(ctx, slug)) fail("bad_request", `'${slug}' is already taken`);
+    const orgId = await ctx.db.insert("orgs", { slug, createdBy: user._id, createdAt: Date.now() });
+    await ctx.db.insert("orgMembers", { orgId, userId: user._id, role: "owner" });
+    return { org: slug, role: "owner" };
+  },
+});
+
+async function orgMembership(ctx: QueryCtx, user: Doc<"users">, slug: string, needOwner = false) {
+  const org = await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", slug.trim().toLowerCase())).unique();
+  if (!org) fail("not_found", `no org '${slug}'`);
+  const m = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", user._id)).unique();
+  if (!m) fail("forbidden", `not a member of org '${org.slug}'`);
+  if (needOwner && m.role !== "owner") fail("forbidden", `only an owner of org '${org.slug}' can do this`);
+  return { org, member: m };
+}
+
+export const listOrg = internalQuery({
+  args: { tokenHash: v.string(), org: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { org } = await orgMembership(ctx, user, a.org);
+    const rows = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id)).collect();
+    const members = await Promise.all(
+      rows.map(async (r) => {
+        const u = await ctx.db.get(r.userId);
+        return { name: u?.name ?? "?", email: u?.email ?? u?.name ?? "?", handle: u?.handle ?? null, role: r.role };
+      }),
+    );
+    const projs = await ctx.db.query("projects").withIndex("by_org", (q) => q.eq("orgId", org._id)).collect();
+    return { org: org.slug, members, projects: projs.map((p) => p.slug).sort() };
+  },
+});
+
+export const orgAddMember = internalMutation({
+  args: { tokenHash: v.string(), org: v.string(), email: v.string(), role: v.optional(v.union(v.literal("owner"), v.literal("member"))) },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { org } = await orgMembership(ctx, user, a.org, true);
+    const target = await userByEmail(ctx, a.email);
+    if (!target || target.disabled) fail("not_found", `no active user '${a.email}' on this server (invite them to a project first)`);
+    const role = a.role ?? "member";
+    const existing = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", target._id)).unique();
+    if (existing) {
+      await ctx.db.patch(existing._id, { role });
+      return { org: org.slug, email: target.email ?? target.name, role, status: "updated" };
+    }
+    await ctx.db.insert("orgMembers", { orgId: org._id, userId: target._id, role });
+    return { org: org.slug, email: target.email ?? target.name, role, status: "added" };
+  },
+});
+
+export const orgRemoveMember = internalMutation({
+  args: { tokenHash: v.string(), org: v.string(), email: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { org } = await orgMembership(ctx, user, a.org, true);
+    const target = await userByEmail(ctx, a.email);
+    if (!target) fail("not_found", `no user '${a.email}'`);
+    const existing = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", target._id)).unique();
+    if (!existing) fail("not_found", `'${a.email}' is not in org '${org.slug}'`);
+    if (existing.role === "owner") {
+      const owners = (await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id)).collect()).filter((r) => r.role === "owner");
+      if (owners.length <= 1) fail("bad_request", "cannot remove the last owner of an org");
+    }
+    await ctx.db.delete(existing._id);
+    return { org: org.slug, removed: target.email ?? target.name };
+  },
+});
+
+// Create a project under your personal handle (<handle>/<name>) or an org you belong to (<org>/<name>).
+// A bare name (<name>) is automatically scoped under your personal handle.
 export const createProject = internalMutation({
   args: { tokenHash: v.string(), slug: v.string() },
-  handler: async (ctx, { tokenHash, slug }) => {
+  handler: async (ctx, { tokenHash, slug: rawSlug }) => {
     const user = await userFromToken(ctx, tokenHash);
-    if (process.env.OPEN_SIGNUP !== "true") {
-      const admin = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-      const isAdmin = !!admin && user.email === admin;
-      const ownsAny = (await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", user._id)).collect()).some((m) => m.role === "owner");
-      const anyProject = await ctx.db.query("projects").first();
-      if (!isAdmin && !ownsAny && anyProject)
-        fail("forbidden", "only the server admin or an existing project owner can create new projects");
+    const clean = rawSlug.trim().toLowerCase();
+    if (!SLUG.test(clean)) fail("bad_request", SLUG_RULE);
+    const handle = await ensureHandle(ctx, user);
+    const [ns, name] = clean.includes("/") ? clean.split("/") : [handle, clean];
+    const slug = `${ns}/${name}`;
+    let orgId: Id<"orgs"> | undefined;
+    if (ns !== handle) {
+      const org = await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", ns)).unique();
+      if (!org) fail("forbidden", `namespace '${ns}' is not your handle ('${handle}') and no org '${ns}' exists. Run 'sharedthink org create ${ns}' first.`);
+      const om = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", user._id)).unique();
+      if (!om) fail("forbidden", `you are not in org '${ns}'`);
+      orgId = org._id;
     }
-    if (!SLUG.test(slug)) fail("bad_request", SLUG_RULE);
     if (await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", slug)).unique())
       fail("bad_request", `project '${slug}' already exists`);
-    const projectId = await ctx.db.insert("projects", { slug, rules: DEFAULT_RULES, createdAt: Date.now() });
+    const projectId = await ctx.db.insert("projects", { slug, orgId, rules: DEFAULT_RULES, createdAt: Date.now() });
     await ctx.db.insert("members", { projectId, userId: user._id, role: "owner" });
     await ensureBoards(ctx, projectId);
-    return { project: slug, owner: user.name };
+    return { project: slug, owner: user.name, handle };
   },
 });
 
@@ -241,6 +382,7 @@ export const loginConfirm = internalMutation({
       const id = await ctx.db.insert("users", { name: email, email, googleSub: l.sub, createdAt: Date.now() });
       user = (await ctx.db.get(id))!;
     } else if (!user.googleSub) await ctx.db.patch(user._id, { googleSub: l.sub });
+    if (!user.handle) await ensureHandle(ctx, user);
     for (const inv of await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect()) {
       await addMember(ctx, inv.projectId, user._id, inv.role ?? "member");
       await ctx.db.delete(inv._id);
