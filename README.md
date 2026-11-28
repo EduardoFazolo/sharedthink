@@ -41,8 +41,8 @@ npx -y sharedthink add <path>                    # share a file or folder (owner
 Optional: `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
 
 **Send a secret file (a `.env`) to another machine:** on the receiving machine run `receive-securely [path]`: it shows
-a one-time code (good for 5 minutes). On the sending machine run `send-securely <file> --code <code>`, or without
-`--code` in a terminal for a hidden prompt. When an agent sends, you give it the code: that is your OK. The file is
+a one-time code (good for 15 minutes). On the sending machine run `send-securely <file> --code <code>`.
+When an agent sends, you give it the code: that is your OK. The file is
 encrypted on the sending machine with a key made from the code; the server relays it once and can't read it.
 
 `login`: `<server>` is your team's sharedthink server (the invite shows it; after the first login it's saved).

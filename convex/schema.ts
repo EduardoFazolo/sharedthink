@@ -170,7 +170,7 @@ export default defineSchema({
 
   // One-time encrypted file transfers (receive-securely / send-securely), e.g. a .env. The receiving machine makes a
   // secret code that never reaches the server; the server only holds an id derived from it and the encrypted file,
-  // deleted when the receiver collects it or after 5 minutes.
+  // deleted when the receiver collects it or after 15 minutes.
   drops: defineTable({
     dropId: v.string(),
     receiverId: v.id("users"),

@@ -11,7 +11,6 @@ import {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 
 const HOME = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthink");
 const CONFIG = path.join(HOME, "config.json");
@@ -607,8 +606,8 @@ const commands = {
     const { id, key } = dropKeys(code);
     const r = await api("drop/open", { id });
     console.log(
-      `waiting for a file (5 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file> --code <code>\n\n` +
-        `with this code (it works once, for 5 minutes; without it nothing can be sent or read):\n\n  ${code}\n`,
+      `waiting for a file (15 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file> --code <code>\n\n` +
+        `with this code (it works once, for 15 minutes; without it nothing can be sent or read):\n\n  ${code}\n`,
     );
     while (Date.now() < r.expiresAt) {
       await new Promise((ok) => setTimeout(ok, 2000));
@@ -622,7 +621,7 @@ const commands = {
       writeTo(dest, data);
       return console.log(`received ${dest} (${data.length} bytes) from ${p.senderEmail}`);
     }
-    die("nothing arrived in 5 minutes: run 'sharedthink receive-securely' again");
+    die("nothing arrived in 15 minutes: run 'sharedthink receive-securely' again");
   },
 
   // Encrypt a file (e.g. a .env) on this machine and send it to a machine waiting in receive-securely.
@@ -635,10 +634,8 @@ const commands = {
     const data = fs.readFileSync(src);
     if (data.length > 512 * 1024) die(`file too large (${data.length} bytes; 512 KB at most)`);
     needToken();
-    let code = typeof flags.code === "string" ? flags.code : "";
-    if (!code && process.stdin.isTTY) code = await askCode(path.basename(src), data.length);
+    const code = String(typeof flags.code === "string" ? flags.code : pos[1] ?? "").trim();
     if (!code) die(`${usage}\nNo code yet: ask your human for it (the receiving machine shows it after 'receive-securely'), then run this again with --code.`);
-    code = code.trim();
     if (!/^[A-Za-z0-9_-]{22}$/.test(code)) die("that isn't a code from receive-securely (22 characters). Nothing was sent.");
     const { id, key } = dropKeys(code);
     const info = await api("drop/info", { id });
@@ -678,19 +675,6 @@ function decryptDrop(p, key, id) {
   }
   const n = plain.readUInt16BE(0);
   return { filename: plain.subarray(2, 2 + n).toString(), data: plain.subarray(2 + n) };
-}
-
-// In a terminal, ask for the code without showing it on screen.
-function askCode(filename, size) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-    rl.question(`code from the receiving machine, to send '${filename}' (${size} bytes) (hidden): `, (a) => {
-      rl.close();
-      process.stdout.write("\n");
-      resolve(a);
-    });
-    rl._writeToOutput = () => {}; // don't echo the code
-  });
 }
 
 const [cmd, ...rest] = process.argv.slice(2);

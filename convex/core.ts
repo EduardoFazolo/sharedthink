@@ -1423,7 +1423,7 @@ export const rulesDelivered = internalMutation({
 // The receiving machine makes a secret code and shows it to its human. The code never reaches the server: both
 // machines derive this id and the encryption key from it. The server only relays the encrypted file, once.
 
-const DROP_TTL_MS = 5 * 60_000;
+const DROP_TTL_MS = 15 * 60_000;
 const DROPS_PER_USER = 5; // waiting at the same time
 const MAX_CIPHERTEXT = 800_000; // base64 of a 512 KB file, with room
 const DROP_ID = /^[0-9a-f]{32}$/;
