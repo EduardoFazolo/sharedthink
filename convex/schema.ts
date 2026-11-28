@@ -168,6 +168,23 @@ export default defineSchema({
   // update: the last project update (n) this session was shown.
   mcpSessions: defineTable({ sessionId: v.string(), version: v.string(), update: v.optional(v.number()), at: v.number() }).index("by_session", ["sessionId"]),
 
+  // One-time encrypted file transfers (receive-securely / send-securely), e.g. a .env. The receiving machine makes a
+  // secret code that never reaches the server; the server only holds an id derived from it and the encrypted file,
+  // deleted when the receiver collects it or after 5 minutes.
+  drops: defineTable({
+    dropId: v.string(),
+    receiverId: v.id("users"),
+    receiverEmail: v.string(),
+    senderEmail: v.optional(v.string()),
+    iv: v.optional(v.string()),
+    tag: v.optional(v.string()),
+    ciphertext: v.optional(v.string()),
+    expiresAt: v.number(),
+  })
+    .index("by_drop", ["dropId"])
+    .index("by_receiver", ["receiverId"])
+    .index("by_expires", ["expiresAt"]),
+
   // A shared doc: a file or a folder stored as one bundle. Updating it replaces the bundle. Docs sit in collections:
   // skills (folders with a SKILL.md, installed where agents load skills), knowledge, or any name a project uses.
   skills: defineTable({

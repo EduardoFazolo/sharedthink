@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 // sharedthink CLI: a team's shared brain for agents. Zero dependencies.
 import { execSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  hkdfSync,
+  randomBytes,
+} from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 
 const HOME = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthink");
 const CONFIG = path.join(HOME, "config.json");
@@ -581,7 +589,149 @@ const commands = {
     saveLogin(r.token, loginFor(url)?.email);
     console.log(`rotated token for ${url}. Re-run 'sharedthink init' in each linked repo to update its MCP config.`);
   },
+
+  // Wait for a file (e.g. a .env) sent from another machine with send-securely. Shows a one-time code for the sender.
+  async "receive-securely"({ pos, flags }) {
+    const writeTo = (dest, data) => {
+      if (fs.existsSync(dest) && fs.lstatSync(dest).isSymbolicLink()) die(`${dest} is a symlink: not writing through it`);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      try {
+        fs.writeFileSync(dest, data, { mode: 0o600, flag: flags.force ? "w" : "wx" }); // wx: never replaces a file
+      } catch (e) {
+        if (e.code === "EEXIST") die(`${dest} already exists (pass --force to replace it)`);
+        throw e;
+      }
+      fs.chmodSync(dest, 0o600);
+    };
+    if (pos[0] && !flags.force && fs.existsSync(path.resolve(pos[0]))) die(`${path.resolve(pos[0])} already exists (pass --force to replace it)`);
+    const code = randomBytes(16).toString("base64url");
+    const { id, key } = dropKeys(code);
+    const r = await api("drop/open", { id });
+    console.log(
+      `waiting for a file (5 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file>\n\n` +
+        `and give it this code when it asks (it is the key to the file: pass it privately, it works once):\n\n  ${code}\n`,
+    );
+    while (Date.now() < r.expiresAt) {
+      await new Promise((ok) => setTimeout(ok, 2000));
+      const p = await api("drop/poll", { id });
+      if (p.status !== "ready") continue;
+      const { filename, data } = decryptDrop(p, key, id);
+      // Without a path, the sender's file name is used, in this folder only.
+      const name = path.basename(filename);
+      if (!pos[0] && !/^[A-Za-z0-9._-]{1,100}$/.test(name)) die(`the sender's file name isn't a plain name: run again with a path, e.g. receive-securely .env`);
+      const dest = path.resolve(pos[0] || name);
+      writeTo(dest, data);
+      return console.log(`received ${dest} (${data.length} bytes) from ${p.senderEmail}`);
+    }
+    die("nothing arrived in 5 minutes: run 'sharedthink receive-securely' again");
+  },
+
+  // Encrypt a file (e.g. a .env) on this machine and send it to a machine waiting in receive-securely.
+  // The code is asked for where an agent running this command can't see it: a hidden prompt, or a local browser page.
+  async "send-securely"({ pos, flags }) {
+    if (!pos[0]) die("usage: sharedthink send-securely <file>   (then enter the code the receiving machine shows)");
+    if (flags.code) die("don't pass the code on the command line: run without --code and enter it when asked");
+    const src = path.resolve(pos[0]);
+    if (!fs.existsSync(src) || !fs.statSync(src).isFile()) die(`${src} is not a file`);
+    const data = fs.readFileSync(src);
+    if (data.length > 512 * 1024) die(`file too large (${data.length} bytes; 512 KB at most)`);
+    needToken();
+    const code = (await askCode(path.basename(src), data.length, !!flags["no-browser"])).trim();
+    if (!/^[A-Za-z0-9_-]{22}$/.test(code)) die("that isn't a code from receive-securely (22 characters). Nothing was sent.");
+    const { id, key } = dropKeys(code);
+    const info = await api("drop/info", { id });
+    const r = await api("drop/put", { id, ...encryptDrop(data, path.basename(src), key, id) });
+    console.log(`sent ${path.basename(src)} (${data.length} bytes, encrypted) to ${r.to ?? info.receiverEmail}`);
+  },
 };
+
+// The code is the only secret. The server gets an id derived from it (to match the two machines), never the code or the key.
+function dropKeys(code) {
+  const secret = Buffer.from(code, "base64url");
+  const derive = (label, len) => Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), Buffer.from(`sharedthink-transfer-v1 ${label}`), len));
+  return { id: derive("id", 16).toString("hex"), key: derive("key", 32) };
+}
+function encryptDrop(fileBuf, filename, key, id) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from(`sharedthink-transfer-v1 ${id}`));
+  const name = Buffer.from(filename);
+  const head = Buffer.alloc(2);
+  head.writeUInt16BE(name.length);
+  const ciphertext = Buffer.concat([cipher.update(Buffer.concat([head, name, fileBuf])), cipher.final()]);
+  return { iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") };
+}
+function decryptDrop(p, key, id) {
+  const iv = Buffer.from(String(p.iv), "base64");
+  const tag = Buffer.from(String(p.tag), "base64");
+  if (iv.length !== 12 || tag.length !== 16) die("the file arrived damaged: nothing was written");
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+  decipher.setAAD(Buffer.from(`sharedthink-transfer-v1 ${id}`));
+  decipher.setAuthTag(tag);
+  let plain;
+  try {
+    plain = Buffer.concat([decipher.update(Buffer.from(String(p.ciphertext), "base64")), decipher.final()]);
+  } catch {
+    die("the file doesn't match this code (damaged or tampered with): nothing was written");
+  }
+  const n = plain.readUInt16BE(0);
+  return { filename: plain.subarray(2, 2 + n).toString(), data: plain.subarray(2 + n) };
+}
+
+// Ask the human for the code without showing it: a hidden prompt in a terminal, or a page on this machine when there
+// is no terminal (an agent ran the command). The agent sees the page's address but not what the human types there.
+function askCode(filename, size, noBrowser) {
+  const what = `'${filename}' (${size} bytes)`;
+  if (process.stdin.isTTY) {
+    return new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+      rl.question(`code from the receiving machine, to send ${what} (hidden): `, (a) => {
+        rl.close();
+        process.stdout.write("\n");
+        resolve(a);
+      });
+      rl._writeToOutput = () => {}; // don't echo the code
+    });
+  }
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const nonce = randomBytes(24).toString("hex");
+  const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" };
+  const page = (body) =>
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sharedthink</title>` +
+    `<style>body{font:16px/1.5 system-ui,sans-serif;max-width:480px;margin:12vh auto;padding:0 16px}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #888}input{width:100%;box-sizing:border-box;margin:12px 0}</style>${body}`;
+  return new Promise((resolve) => {
+    const done = (v) => {
+      clearTimeout(timer);
+      server.close();
+      resolve(v);
+    };
+    const server = http.createServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "GET" && u.searchParams.get("n") === nonce) {
+        res.writeHead(200, headers);
+        return res.end(page(`<h2>Send ${esc(what)}</h2><p>Paste the code the receiving machine shows. Leave this page to cancel.</p>` +
+          `<form method="post" action="/?n=${nonce}"><input name="code" type="password" autocomplete="off" autofocus><button>Encrypt and send</button></form>`));
+      }
+      if (req.method === "POST" && u.searchParams.get("n") === nonce) {
+        let body = "";
+        req.on("data", (c) => { body += c; if (body.length > 4096) req.destroy(); });
+        return req.on("end", () => {
+          res.writeHead(200, headers);
+          res.end(page("<h2>Got it</h2><p>Back to the terminal for the result. You can close this page.</p>"));
+          done(new URLSearchParams(body).get("code") ?? "");
+        });
+      }
+      res.writeHead(404, headers);
+      res.end();
+    });
+    const timer = setTimeout(() => done(""), 4 * 60_000);
+    server.listen(0, "127.0.0.1", () => {
+      const url = `http://127.0.0.1:${server.address().port}/?n=${nonce}`;
+      console.log(`waiting for the human to enter the code in the browser (4 minutes):\n  ${url}`);
+      if (!noBrowser) openBrowser(url);
+    });
+  });
+}
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || !commands[cmd]) {
@@ -592,6 +742,8 @@ if (!cmd || !commands[cmd]) {
   projects                              list projects your account belongs to
   handle <name>                         claim or change your personal handle (<handle>/<project>)
   org <list|create|info|add|rm>         manage organizations (<org>/<project>)
+  receive-securely [path] [--force]     wait for a file (e.g. .env) from another machine; shows a one-time code
+  send-securely <file>                  encrypt a file and send it there; asks for that code (never an agent's to see)
   logout [--url <server>]               revoke this machine's token and remove it locally
   rotate [--url <server>]               replace this machine's token immediately
   init <project>                        link this repo to a project (creates <handle>/<name> or <org>/<name> if new)

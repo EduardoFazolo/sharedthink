@@ -11,7 +11,7 @@ const http = httpRouter();
 
 const VERSION = "0.7.0";
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
-const TOOLS_REV = "5";
+const TOOLS_REV = "6";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const DOCS_DIR = ".sharedthink"; // every other collection: .sharedthink/<collection>/<name>
@@ -303,6 +303,21 @@ const ops: Record<string, Op> = {
     const r = await ctx.runMutation(internal.core.rotateToken, { tokenHash: need(t), newTokenHash: await sha256(token) });
     return { ...r, token };
   },
+
+  "drop/open": (ctx, t, b) => ctx.runMutation(internal.core.dropOpen, { tokenHash: need(t), dropId: String(b.id ?? "") }),
+
+  "drop/info": (ctx, t, b) => ctx.runQuery(internal.core.dropInfo, { tokenHash: need(t), dropId: String(b.id ?? "") }),
+
+  "drop/put": (ctx, t, b) =>
+    ctx.runMutation(internal.core.dropPut, {
+      tokenHash: need(t),
+      dropId: String(b.id ?? ""),
+      iv: String(b.iv ?? ""),
+      tag: String(b.tag ?? ""),
+      ciphertext: String(b.ciphertext ?? ""),
+    }),
+
+  "drop/poll": (ctx, t, b) => ctx.runMutation(internal.core.dropPoll, { tokenHash: need(t), dropId: String(b.id ?? "") }),
 };
 
 for (const [name, op] of Object.entries(ops)) {
@@ -470,6 +485,8 @@ const PROJECT_TOOL = {
     "add a column to a board, or a board for a separate stream of work | board_remove (name): owner only. " +
     "link (name, kind repo|folder, location: repo URL or absolute folder path, about, readers: emails, auto: answer without asking the human) | unlink (name): " +
     "repos owner only, folders by anyone (only they can read it). remove_doc (name, collection: skills | knowledge | ...): owner or maintainer. " +
+    "Account, not tied to this project: whoami (your handle, orgs and projects) | set_handle (name) | org_create (name) | org_info (name) | " +
+    "org_add (name: the org, email, role owner|member) | org_remove (name: the org, email). " +
     "To share a skill folder (owner/maintainer): npx -y sharedthink@latest skill add <folder> --project <project>. To add a doc (owner/maintainer): npx -y sharedthink@latest add <path> --project <project>. " +
     "The show actions are safe to repeat on ECONNRESET or a timeout; after a failed change, show first to check whether it landed.",
   // Mixed tool: the show actions only read, the rest write. Hints are per tool, so it's marked as a writer.
@@ -483,10 +500,11 @@ const PROJECT_TOOL = {
           "members", "rules", "boards", "links", "docs", "machines",
           "invite", "set_role", "remove", "set_rules", "board_set", "board_remove", "link", "unlink", "remove_doc",
           "update_set", "update_done", "update_close",
+          "whoami", "set_handle", "org_create", "org_info", "org_add", "org_remove",
         ],
       },
       email: { type: "string" },
-      role: { type: "string", enum: ["member", "maintainer"] },
+      role: { type: "string", enum: ["member", "maintainer", "owner"] },
       name: { type: "string" },
       collection: { type: "string" },
       kind: { type: "string", enum: ["repo", "folder"] },
@@ -665,7 +683,40 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
         ? list.map((k: any) => `${k.collection}/${k.name}@${k.hash} (by ${flat(k.by)}, ${age(k.updatedAt)})`).join("\n")
         : "no shared docs";
     }
+    case "whoami": {
+      const r = await ops.whoami(ctx, t, {});
+      return [
+        `${r.email}${r.handle ? ` (@${r.handle})` : ""}`,
+        r.orgs.length ? `orgs: ${r.orgs.map((o: any) => `${o.slug} (${o.role})`).join(", ")}` : "orgs: none",
+        r.projects.length ? `projects:\n${r.projects.map((x: any) => `- ${x.slug} (${x.role})`).join("\n")}` : "projects: none",
+      ].join("\n");
+    }
+    case "set_handle": {
+      const r = await ops["handle/set"](ctx, t, { handle: a.name });
+      return `handle set to @${r.handle}: new personal projects are ${r.handle}/<name>`;
+    }
+    case "org_create": {
+      const r = await ops["org/create"](ctx, t, { org: a.name });
+      return `created org '${r.org}' (you are ${r.role}). New projects under it: npx -y sharedthink@latest init ${r.org}/<name> in the repo root.`;
+    }
+    case "org_info": {
+      const r = await ops["org/info"](ctx, t, { org: a.name });
+      return [
+        `org ${r.org}`,
+        `members:\n${r.members.map((m: any) => `- ${flat(m.email)}${m.handle ? ` (@${m.handle})` : ""}: ${m.role}`).join("\n")}`,
+        r.projects.length ? `projects: ${r.projects.join(", ")}` : "projects: none",
+      ].join("\n");
+    }
+    case "org_add": {
+      const r = await ops["org/add"](ctx, t, { org: a.name, email: a.email, role: a.role === "owner" ? "owner" : "member" });
+      return `${r.status} ${r.email} in org '${r.org}' as ${r.role}`;
+    }
+    case "org_remove": {
+      const r = await ops["org/rm"](ctx, t, { org: a.name, email: a.email });
+      return `removed ${r.removed} from org '${r.org}'`;
+    }
     case "invite": {
+      if (a.role === "owner") throw new ConvexError({ code: "bad_request", message: "invite as member or maintainer" });
       const r = await ops.invite(ctx, t, { ...P, email: a.email, role: a.role });
       if (r.already) return `${r.email} is already in the project (${r.role}); use set_role to change their role`;
       return r.added

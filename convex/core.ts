@@ -1418,3 +1418,82 @@ export const rulesDelivered = internalMutation({
     return { rules, update: upd };
   },
 });
+
+// ---------- one-time encrypted file transfers (e.g. a .env) ----------
+// The receiving machine makes a secret code and shows it to its human. The code never reaches the server: both
+// machines derive this id and the encryption key from it. The server only relays the encrypted file, once.
+
+const DROP_TTL_MS = 5 * 60_000;
+const DROPS_PER_USER = 5; // waiting at the same time
+const MAX_CIPHERTEXT = 800_000; // base64 of a 512 KB file, with room
+const DROP_ID = /^[0-9a-f]{32}$/;
+
+async function dropById(ctx: QueryCtx, dropId: string) {
+  if (!DROP_ID.test(dropId)) fail("bad_request", "invalid transfer id");
+  const d = await ctx.db.query("drops").withIndex("by_drop", (q) => q.eq("dropId", dropId)).unique();
+  if (!d || d.expiresAt < Date.now()) fail("not_found", "no receiver is waiting with that code (wrong code, expired, or already used)");
+  return d;
+}
+
+export const dropOpen = internalMutation({
+  args: { tokenHash: v.string(), dropId: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    if (!DROP_ID.test(a.dropId)) fail("bad_request", "invalid transfer id");
+    const now = Date.now();
+    const mine = await ctx.db.query("drops").withIndex("by_receiver", (q) => q.eq("receiverId", user._id)).collect();
+    for (const d of mine.filter((d) => d.expiresAt < now)) await ctx.db.delete(d._id);
+    if (mine.filter((d) => d.expiresAt >= now).length >= DROPS_PER_USER) fail("rate_limited", "too many transfers waiting: try again in a few minutes");
+    if (await ctx.db.query("drops").withIndex("by_drop", (q) => q.eq("dropId", a.dropId)).unique()) fail("bad_request", "try again");
+    const expiresAt = now + DROP_TTL_MS;
+    await ctx.db.insert("drops", { dropId: a.dropId, receiverId: user._id, receiverEmail: user.email ?? user.name, expiresAt });
+    return { expiresAt };
+  },
+});
+
+// The sender checks who is waiting before sending.
+export const dropInfo = internalQuery({
+  args: { tokenHash: v.string(), dropId: v.string() },
+  handler: async (ctx, a) => {
+    await userFromToken(ctx, a.tokenHash);
+    const d = await dropById(ctx, a.dropId);
+    if (d.ciphertext) fail("not_found", "that code was already used");
+    return { receiverEmail: d.receiverEmail };
+  },
+});
+
+export const dropPut = internalMutation({
+  args: { tokenHash: v.string(), dropId: v.string(), iv: v.string(), tag: v.string(), ciphertext: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    if (a.iv.length !== 16 || a.tag.length !== 24) fail("bad_request", "invalid encryption data");
+    if (!a.ciphertext || a.ciphertext.length > MAX_CIPHERTEXT) fail("bad_request", "file too large (512 KB at most)");
+    const d = await dropById(ctx, a.dropId);
+    if (d.ciphertext) fail("not_found", "that code was already used");
+    await ctx.db.patch(d._id, { senderEmail: user.email ?? user.name, iv: a.iv, tag: a.tag, ciphertext: a.ciphertext });
+    return { to: d.receiverEmail };
+  },
+});
+
+// Only the account that is waiting can collect, and only once: the row is deleted as it is handed over.
+export const dropPoll = internalMutation({
+  args: { tokenHash: v.string(), dropId: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const d = await dropById(ctx, a.dropId);
+    if (d.receiverId !== user._id) fail("not_found", "no receiver is waiting with that code (wrong code, expired, or already used)");
+    if (!d.ciphertext) return { status: "waiting" as const };
+    await ctx.db.delete(d._id);
+    return { status: "ready" as const, senderEmail: d.senderEmail!, iv: d.iv!, tag: d.tag!, ciphertext: d.ciphertext };
+  },
+});
+
+export const cleanDrops = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<null> => {
+    const old = await ctx.db.query("drops").withIndex("by_expires", (q) => q.lt("expiresAt", Date.now())).take(500);
+    for (const d of old) await ctx.db.delete(d._id);
+    if (old.length === 500) await ctx.scheduler.runAfter(0, internal.core.cleanDrops, {});
+    return null;
+  },
+});
