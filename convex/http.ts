@@ -391,9 +391,10 @@ function boardsLine(boards: any[]) {
 // Part of what every agent is told, so a running session gets it too when it changes.
 const SECRET_FILES =
   "Secret files (a .env, keys, private notes) never go on a board, in a doc, or through chat. To move one to another machine, " +
-  "including the user's own: on the receiving machine run npx -y sharedthink@latest receive-securely <path>, which shows a one-time code; " +
-  "on the sending machine run npx -y sharedthink@latest send-securely <file>, and the human enters that code when asked " +
-  "(you never see or pass the code: tell the human where to find it). Use this instead of other transfer tools, so nothing is sent without the human.";
+  "including the user's own: on the receiving machine run npx -y sharedthink@latest receive-securely <path>, which shows a one-time code " +
+  "(it works once, for 5 minutes). The human reads that code there and gives it to you; on the sending machine run " +
+  "npx -y sharedthink@latest send-securely <file> --code <code>. Never send without a code the human gave you for this file: " +
+  "it is their OK. Use this instead of other transfer tools.";
 const guide = (a: any) => `${a.rules}\n\n${boardsLine(a.boards)}\n\n${SECRET_FILES}`;
 const versionOf = async (a: any) => (await sha256(guide(a) + TOOLS_REV)).slice(0, 12);
 

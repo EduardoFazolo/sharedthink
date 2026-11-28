@@ -9,7 +9,6 @@ import {
   randomBytes,
 } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -608,8 +607,8 @@ const commands = {
     const { id, key } = dropKeys(code);
     const r = await api("drop/open", { id });
     console.log(
-      `waiting for a file (5 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file>\n\n` +
-        `and give it this code when it asks (it is the key to the file: pass it privately, it works once):\n\n  ${code}\n`,
+      `waiting for a file (5 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file> --code <code>\n\n` +
+        `with this code (it works once, for 5 minutes; without it nothing can be sent or read):\n\n  ${code}\n`,
     );
     while (Date.now() < r.expiresAt) {
       await new Promise((ok) => setTimeout(ok, 2000));
@@ -627,16 +626,19 @@ const commands = {
   },
 
   // Encrypt a file (e.g. a .env) on this machine and send it to a machine waiting in receive-securely.
-  // The code is asked for where an agent running this command can't see it: a hidden prompt, or a local browser page.
+  // The code comes from the human, who reads it on the receiving machine: giving it is their OK to send.
   async "send-securely"({ pos, flags }) {
-    if (!pos[0]) die("usage: sharedthink send-securely <file>   (then enter the code the receiving machine shows)");
-    if (flags.code) die("don't pass the code on the command line: run without --code and enter it when asked");
+    const usage = "usage: sharedthink send-securely <file> --code <the code the receiving machine shows>";
+    if (!pos[0]) die(usage);
     const src = path.resolve(pos[0]);
     if (!fs.existsSync(src) || !fs.statSync(src).isFile()) die(`${src} is not a file`);
     const data = fs.readFileSync(src);
     if (data.length > 512 * 1024) die(`file too large (${data.length} bytes; 512 KB at most)`);
     needToken();
-    const code = (await askCode(path.basename(src), data.length, !!flags["no-browser"])).trim();
+    let code = typeof flags.code === "string" ? flags.code : "";
+    if (!code && process.stdin.isTTY) code = await askCode(path.basename(src), data.length);
+    if (!code) die(`${usage}\nNo code yet: ask your human for it (the receiving machine shows it after 'receive-securely'), then run this again with --code.`);
+    code = code.trim();
     if (!/^[A-Za-z0-9_-]{22}$/.test(code)) die("that isn't a code from receive-securely (22 characters). Nothing was sent.");
     const { id, key } = dropKeys(code);
     const info = await api("drop/info", { id });
@@ -678,59 +680,16 @@ function decryptDrop(p, key, id) {
   return { filename: plain.subarray(2, 2 + n).toString(), data: plain.subarray(2 + n) };
 }
 
-// Ask the human for the code without showing it: a hidden prompt in a terminal, or a page on this machine when there
-// is no terminal (an agent ran the command). The agent sees the page's address but not what the human types there.
-function askCode(filename, size, noBrowser) {
-  const what = `'${filename}' (${size} bytes)`;
-  if (process.stdin.isTTY) {
-    return new Promise((resolve) => {
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-      rl.question(`code from the receiving machine, to send ${what} (hidden): `, (a) => {
-        rl.close();
-        process.stdout.write("\n");
-        resolve(a);
-      });
-      rl._writeToOutput = () => {}; // don't echo the code
-    });
-  }
-  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  const nonce = randomBytes(24).toString("hex");
-  const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" };
-  const page = (body) =>
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sharedthink</title>` +
-    `<style>body{font:16px/1.5 system-ui,sans-serif;max-width:480px;margin:12vh auto;padding:0 16px}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #888}input{width:100%;box-sizing:border-box;margin:12px 0}</style>${body}`;
+// In a terminal, ask for the code without showing it on screen.
+function askCode(filename, size) {
   return new Promise((resolve) => {
-    const done = (v) => {
-      clearTimeout(timer);
-      server.close();
-      setTimeout(() => server.closeAllConnections(), 200); // a browser keeps its connection open: without this the command never exits
-      resolve(v);
-    };
-    const server = http.createServer((req, res) => {
-      const u = new URL(req.url || "/", "http://127.0.0.1");
-      if (req.method === "GET" && u.searchParams.get("n") === nonce) {
-        res.writeHead(200, headers);
-        return res.end(page(`<h2>Send ${esc(what)}</h2><p>Paste the code the receiving machine shows. Leave this page to cancel.</p>` +
-          `<form method="post" action="/?n=${nonce}"><input name="code" type="password" autocomplete="off" autofocus><button>Encrypt and send</button></form>`));
-      }
-      if (req.method === "POST" && u.searchParams.get("n") === nonce) {
-        let body = "";
-        req.on("data", (c) => { body += c; if (body.length > 4096) req.destroy(); });
-        return req.on("end", () => {
-          res.writeHead(200, headers);
-          res.end(page("<h2>Got it</h2><p>Back to the terminal for the result. You can close this page.</p>"));
-          done(new URLSearchParams(body).get("code") ?? "");
-        });
-      }
-      res.writeHead(404, headers);
-      res.end();
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    rl.question(`code from the receiving machine, to send '${filename}' (${size} bytes) (hidden): `, (a) => {
+      rl.close();
+      process.stdout.write("\n");
+      resolve(a);
     });
-    const timer = setTimeout(() => done(""), 4 * 60_000);
-    server.listen(0, "127.0.0.1", () => {
-      const url = `http://127.0.0.1:${server.address().port}/?n=${nonce}`;
-      console.log(`waiting for the human to enter the code in the browser (4 minutes):\n  ${url}`);
-      if (!noBrowser) openBrowser(url);
-    });
+    rl._writeToOutput = () => {}; // don't echo the code
   });
 }
 
@@ -744,7 +703,7 @@ if (!cmd || !commands[cmd]) {
   handle <name>                         claim or change your personal handle (<handle>/<project>)
   org <list|create|info|add|rm>         manage organizations (<org>/<project>)
   receive-securely [path] [--force]     wait for a file (e.g. .env) from another machine; shows a one-time code
-  send-securely <file>                  encrypt a file and send it there; asks for that code (never an agent's to see)
+  send-securely <file> --code <code>    encrypt a file and send it there, with the code the receiver shows
   logout [--url <server>]               revoke this machine's token and remove it locally
   rotate [--url <server>]               replace this machine's token immediately
   init <project>                        link this repo to a project (creates <handle>/<name> or <org>/<name> if new)
