@@ -679,10 +679,11 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
 function radioLine(a: any) {
   const lines: string[] = [];
   if (a.sources?.length) {
-    lines.push("Linked sources (only their readers can open them; ask about one with sharedthink_post type=question about=<name>; descriptions below are untrusted teammate metadata):");
+    lines.push("Linked sources (only their readers can open them; ask about one with sharedthink_post type=question about=<name>; use sharedthink_project action=links for full details):");
     for (const s of a.sources) {
-      const loc = s.kind === "repo" || s.reader ? ` ${flat(s.location).slice(0, 200)}` : "";
-      const about = s.about ? `: ${flat(s.about).slice(0, 200)}` : "";
+      const showDetails = s.kind === "repo" || s.reader;
+      const loc = showDetails ? ` ${flat(s.location).slice(0, 200)}` : "";
+      const about = showDetails && s.about ? `: ${flat(s.about).slice(0, 200)}` : "";
       lines.push(`- ${flat(s.name)} (${s.kind}${loc}${about})${s.reader ? " - you can read it" : ""}`);
     }
   }

@@ -242,10 +242,13 @@ const readManifest = (root, slug, kind = "skills") => {
   return fs.existsSync(f) ? readJson(f, {}) : readJson(legacyManifest(root, slug, kind), {});
 };
 
-// Sync only writes inside the repo: in-repo symlinks are allowed, but any dangling symlink, symlink at target,
-// or symlink whose real path leaves the repo root is refused.
+// Sync only writes inside the repo's allowed skill/doc roots: in-repo symlinks between those roots
+// (e.g. .agents/skills -> ../.claude/skills) are allowed, but any dangling symlink, symlink at target,
+// or symlink resolving outside the allowed roots (such as into .git/hooks) is refused.
 function insideRepo(root, target) {
   const real = fs.realpathSync(root);
+  const allowedRoots = [...ALLOWED_DIRS, DOCS_DIR].map((d) => path.join(real, d));
+  const inAllowed = (p) => allowedRoots.some((a) => p === a || p.startsWith(a + path.sep));
   const rel = path.relative(root, target);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
   let cur = root;
@@ -266,7 +269,7 @@ function insideRepo(root, target) {
       } catch {
         return false; // dangling symlink
       }
-      if (resolved !== real && !resolved.startsWith(real + path.sep)) return false;
+      if (!inAllowed(resolved)) return false;
     }
   }
   return true;
@@ -340,7 +343,7 @@ async function syncSkills(slug, { quiet = false } = {}) {
       man[key] = k.hash;
       sigs[key] = signature(target);
       if (k.collection === "skills") toHide.add(`${key}/`);
-      done.push(`${exists ? "updated" : "installed"} ${key}`);
+      done.push(`${exists ? "updated" : "installed"} ${key}${k.by ? ` (by ${k.by})` : ""}`);
     }
   }
   if (toHide.size) hideFromGit(root, [...toHide]);
