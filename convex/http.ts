@@ -4,6 +4,8 @@ import { internal } from "./_generated/api";
 import { SECRET_PATTERNS } from "./core";
 import { ConvexError } from "convex/values";
 import { newToken, sha256 } from "./crypto";
+import { qrSvg } from "./qr";
+import { aboutOf, textFiles } from "./about";
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -11,7 +13,7 @@ const http = httpRouter();
 
 const VERSION = "0.7.0";
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
-const TOOLS_REV = "6";
+const TOOLS_REV = "7";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const DOCS_DIR = ".sharedthink"; // every other collection: .sharedthink/<collection>/<name>
@@ -53,6 +55,30 @@ function need(tokenHash: string | undefined): string {
 // ---------- operations shared by the CLI (REST) and MCP ----------
 
 type Op = (ctx: ActionCtx, tokenHash: string | undefined, body: any) => Promise<any>;
+
+// Guest codes: 10 characters people can read aloud and type (no 0/O, 1/I/L), shown as ABCDE-FGHJK.
+const GUEST_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+function newGuestCode() {
+  let out = "";
+  while (out.length < 10)
+    for (const b of crypto.getRandomValues(new Uint8Array(16)))
+      if (b < 248 && out.length < 10) out += GUEST_ALPHABET[b % 31];
+  return `${out.slice(0, 5)}-${out.slice(5)}`;
+}
+// What the guest typed, however they typed it: lowercase, spaces, no dash.
+const guestCode = (typed: string) => {
+  const c = typed.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return c.length === 10 ? `${c.slice(0, 5)}-${c.slice(5)}` : "";
+};
+const guestHash = (code: string) => sha256(`guest ${code}`);
+const pathParts = (pathname: string) =>
+  pathname.slice(3).split("/").map((x) => {
+    try {
+      return decodeURIComponent(x);
+    } catch {
+      return "";
+    }
+  });
 
 const ops: Record<string, Op> = {
   whoami: (ctx, t) => ctx.runQuery(internal.core.whoami, { tokenHash: need(t) }),
@@ -250,6 +276,7 @@ const ops: Record<string, Op> = {
         collection,
         hash: (await sha256(bundle)).slice(0, 16),
         storageId,
+        about: aboutOf(textFiles(clean)),
       });
     } catch (e) {
       await ctx.storage.delete(storageId); // refused: don't keep a file nobody can see
@@ -267,6 +294,23 @@ const ops: Record<string, Op> = {
     const blob = await ctx.storage.get(k.storageId);
     return { name: k.name, hash: k.hash, files: JSON.parse(blob ? await blob.text() : "[]") };
   },
+
+  // A guest pass: a code that lets someone outside the project read the listed docs and ask questions, for a while.
+  // The code is made here and returned once; only its hash is stored.
+  "guest/create": async (ctx, t, b) => {
+    const code = newGuestCode();
+    const r = await ctx.runMutation(internal.core.guestCreate, {
+      tokenHash: need(t),
+      project: String(b.project),
+      name: String(b.name ?? ""),
+      docs: Array.isArray(b.docs) ? b.docs.map(String) : [],
+      hours: b.hours === undefined ? 24 : Number(b.hours),
+      codeHash: await guestHash(code),
+    });
+    return { ...r, code, link: `${process.env.CONVEX_SITE_URL}/g/${code}` };
+  },
+  "guest/list": (ctx, t, b) => ctx.runQuery(internal.core.guestList, { tokenHash: need(t), project: String(b.project) }),
+  "guest/rm": (ctx, t, b) => ctx.runMutation(internal.core.guestRemove, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? "") }),
 
   "skill/rm": (ctx, t, b) =>
     ctx.runMutation(internal.core.removeSkill, {
@@ -339,7 +383,13 @@ for (const [name, op] of Object.entries(ops)) {
 // ---------- MCP (streamable HTTP, stateless, JSON responses) ----------
 
 // Docs live as files on each machine. The agent keeps them current with the CLI; no daemon, no hooks.
-function skillsLine(project: string, all: { collection: string; name: string; hash: string }[], role: string) {
+// Up to this many docs, the session start lists what each one is about; past it, names only (action=docs has the rest).
+const ABOUT_IN_SESSION = 40;
+const withAbout = (k: { name: string; hash: string; about?: string }, long: boolean) =>
+  `${k.name}@${k.hash}${long && k.about ? ` (${flat(k.about)})` : ""}`;
+
+function skillsLine(project: string, all: { collection: string; name: string; hash: string; about?: string }[], role: string) {
+  const long = all.length <= ABOUT_IN_SESSION;
   const p = `--project ${project}`;
   const skills = all.filter((k) => k.collection === "skills");
   const docs = all.filter((k) => k.collection !== "skills");
@@ -348,15 +398,16 @@ function skillsLine(project: string, all: { collection: string; name: string; ha
     lines.push(`Once per session, before other work, run in the repo root: npx -y sharedthink@latest sync ${p}`);
   if (skills.length)
     lines.push(
-      `Shared skills: ${skills.map((k) => `${k.name}@${k.hash}`).join(", ")} ` +
+      `Shared skills: ${skills.map((k) => withAbout(k, long)).join(", ")} ` +
         `(sync installs or updates them in ${SKILL_DIRS.join(" and ")}; new ones load next session).`,
     );
   if (docs.length) {
     const by = new Map<string, string[]>();
-    for (const k of docs) by.set(k.collection, [...(by.get(k.collection) ?? []), `${k.name}@${k.hash}`]);
+    for (const k of docs) by.set(k.collection, [...(by.get(k.collection) ?? []), withAbout(k, long)]);
     lines.push(
       `Shared docs, what the team wrote down and accepted (sync puts them in ${DOCS_DIR}/<collection>/; read or grep them there before asking or re-discovering):`,
-      ...[...by].map(([c, names]) => `- ${c}: ${names.join(", ")}`),
+      ...[...by].map(([c, names]) => (long ? `- ${c}:\n${names.map((n) => `  - ${n}`).join("\n")}` : `- ${c}: ${names.join(", ")}`)),
+      ...(long ? [] : ["(what each doc is about: sharedthink_project action=docs)"]),
     );
   }
   if (role === "owner" || role === "maintainer") {
@@ -491,7 +542,10 @@ const PROJECT_TOOL = {
     "board_set (name; about: when agents should post there; columns: in order; done: columns that close a card): " +
     "add a column to a board, or a board for a separate stream of work | board_remove (name): owner only. " +
     "link (name, kind repo|folder, location: repo URL or absolute folder path, about, readers: emails, auto: answer without asking the human) | unlink (name): " +
-    "repos owner only, folders by anyone (only they can read it). remove_doc (name, collection: skills | knowledge | ...): owner or maintainer. " +
+    "repos owner only, folders by anyone (only they can read it). " +
+    "guest (name: who it is for; docs: collection/name of each doc they may read; hours: default 24): a temporary pass for someone outside the project. " +
+    "They get a code, a link and a QR; with it they can read only those docs and ask questions (which arrive as question cards), nothing else. " +
+    "guests: show the passes | guest_remove (name): end one now. Owner or maintainer. remove_doc (name, collection: skills | knowledge | ...): owner or maintainer. " +
     "Account, not tied to this project: whoami (your handle, orgs and projects) | set_handle (name) | org_create (name) | org_info (name) | " +
     "org_add (name: the org, email, role owner|member) | org_remove (name: the org, email). " +
     "To share a skill folder (owner/maintainer): npx -y sharedthink@latest skill add <folder> --project <project>. To add a doc (owner/maintainer): npx -y sharedthink@latest add <path> --project <project>. " +
@@ -507,6 +561,7 @@ const PROJECT_TOOL = {
           "members", "rules", "boards", "links", "docs", "machines",
           "invite", "set_role", "remove", "set_rules", "board_set", "board_remove", "link", "unlink", "remove_doc",
           "update_set", "update_done", "update_close",
+          "guest", "guests", "guest_remove",
           "whoami", "set_handle", "org_create", "org_info", "org_add", "org_remove",
         ],
       },
@@ -523,6 +578,8 @@ const PROJECT_TOOL = {
       text: { type: "string" },
       columns: { type: "array", items: { type: "string" } },
       done: { type: "array", items: { type: "string" } },
+      docs: { type: "array", items: { type: "string" } },
+      hours: { type: "number" },
     },
     required: ["action"],
     additionalProperties: false,
@@ -687,7 +744,7 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
     case "docs": {
       const list = await ops.skills(ctx, t, P);
       return list.length
-        ? list.map((k: any) => `${k.collection}/${k.name}@${k.hash} (by ${flat(k.by)}, ${age(k.updatedAt)})`).join("\n")
+        ? list.map((k: any) => `${k.collection}/${k.name}@${k.hash}${k.about ? `: ${flat(k.about)}` : ""} (by ${flat(k.by)}, ${age(k.updatedAt)})`).join("\n")
         : "no shared docs";
     }
     case "whoami": {
@@ -748,6 +805,28 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
     case "unlink":
       await ops.unlink(ctx, t, { ...P, name: a.name });
       return `unlinked '${a.name}'`;
+    case "guest": {
+      const r = await ops["guest/create"](ctx, t, { ...P, name: a.name, docs: a.docs, hours: a.hours });
+      return [
+        `Guest pass '${r.name}' is ready. It works until ${new Date(r.expiresAt).toISOString().slice(0, 16).replace("T", " ")} UTC.`,
+        `The guest can read: ${r.docs.join(", ") || "no docs"}. They can also ask questions, which arrive here as question cards. Nothing else.`,
+        "Give your human these three lines as they are (this is the only time the code is shown):",
+        `Code: ${r.code}  (typed at ${process.env.CONVEX_SITE_URL}/g)`,
+        `Link: ${r.link}`,
+        `QR to scan: ${r.link}/qr`,
+        `End it early with action=guest_remove name=${r.name}.`,
+      ].join("\n");
+    }
+    case "guests": {
+      const list = await ops["guest/list"](ctx, t, P);
+      return list.length
+        ? list.map((g: any) => `${g.name}: ${Math.max(1, Math.round((g.expiresAt - Date.now()) / 3600_000))}h left; reads ${g.docs.join(", ") || "no docs"}; ${g.questions} question(s)`).join("\n")
+        : "no guest passes";
+    }
+    case "guest_remove": {
+      const r = await ops["guest/rm"](ctx, t, { ...P, name: a.name });
+      return `guest pass '${r.name}' ended: its code no longer works`;
+    }
     case "remove_doc":
       await ops["skill/rm"](ctx, t, { ...P, name: a.name, collection: a.collection });
       return `removed '${a.name}'. Machines drop it on their next sync.`;
@@ -974,6 +1053,7 @@ function page(title: string, body: string, status = 200) {
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     },
   });
@@ -1058,6 +1138,167 @@ http.route({
       `<h2>sharedthink</h2><p>A shared brain for your team's AI agents.</p><p><code>${esc(loginCmd())}</code></p><p><a href="/privacy">Privacy</a></p>`,
     ),
   ),
+});
+
+// ---------- guest pages: what someone with a guest pass sees ----------
+
+const GUEST_STYLE = `<style>body{max-width:640px;margin:6vh auto}h2{margin-bottom:4px}.dim{opacity:.65;font-size:14px}
+textarea,input{font:inherit;width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #8884;background:transparent;color:inherit}
+textarea{min-height:110px}.box{border:1px solid #8884;border-radius:10px;padding:12px 14px;margin:12px 0}
+.a{border-left:3px solid #8888;padding-left:12px;margin:8px 0;white-space:pre-wrap}pre{white-space:pre-wrap;word-break:break-word;font:14px/1.5 ui-monospace,monospace}
+a{color:inherit}.qr{background:#fff;padding:8px;border-radius:12px;max-width:340px;margin:16px auto}.center{text-align:center}</style>`;
+const until = (ms: number) => {
+  const h = (ms - Date.now()) / 3600_000;
+  return h >= 48 ? `about ${Math.round(h / 24)} days` : h >= 1.5 ? `about ${Math.round(h)} hours` : `${Math.max(1, Math.round(h * 60))} minutes`;
+};
+const guestGone = (wantsText: boolean) =>
+  wantsText
+    ? new Response("This guest code is wrong, expired, or was removed.\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } })
+    : page(
+        "sharedthink guest",
+        `${GUEST_STYLE}<h2>That code doesn't work</h2><p>It may be mistyped, expired, or removed. Ask the person who gave it to you for a new one.</p>
+<form method="get" action="/g"><p><input name="code" placeholder="ABCDE-FGHJK" autocomplete="off" autocapitalize="characters"></p><button>Open</button></form>`,
+        404,
+      );
+const plain = (text: string, status = 200) =>
+  new Response(text, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" } });
+
+// GET /g: type a code. GET /g?code=...: go to its page.
+http.route({
+  path: "/g",
+  method: "GET",
+  handler: httpAction(async (_ctx, req) => {
+    const typed = new URL(req.url).searchParams.get("code");
+    if (typed !== null) {
+      const code = guestCode(typed);
+      return code ? new Response(null, { status: 303, headers: { Location: `/g/${code}`, "Referrer-Policy": "no-referrer" } }) : guestGone(false);
+    }
+    return page(
+      "sharedthink guest",
+      `${GUEST_STYLE}<h2>Guest access</h2><p>Type the code you were given.</p>
+<form method="get" action="/g"><p><input name="code" placeholder="ABCDE-FGHJK" autocomplete="off" autocapitalize="characters" autofocus></p><button>Open</button></form>`,
+    );
+  }),
+});
+
+// GET /g/<code>: the guest's page. /g/<code>/qr: the QR to show them. /g/<code>/doc/<collection>/<name>: one doc.
+// Add ?text to the page or a doc for plain text (for the guest's AI agent).
+http.route({
+  pathPrefix: "/g/",
+  method: "GET",
+  handler: httpAction(async (ctx, req) => {
+    const url = new URL(req.url);
+    const wantsText = url.searchParams.has("text");
+    const [raw, what, ...rest] = pathParts(url.pathname);
+    const code = guestCode(raw ?? "");
+    const base = `${process.env.CONVEX_SITE_URL}/g/${code}`;
+    try {
+      if (!code) return guestGone(wantsText);
+      const codeHash = await guestHash(code);
+      const g = await ctx.runQuery(internal.core.guestView, { codeHash });
+      if (what === "qr")
+        return page(
+          "sharedthink guest pass",
+          `${GUEST_STYLE}<div class="center"><h2>Guest pass for ${esc(g.project)}</h2><p class="dim">for ${esc(g.name)} · works for ${until(g.expiresAt)} more</p>
+<div class="qr">${qrSvg(base)}</div><p>Scan it, or go to <b>${esc(`${process.env.CONVEX_SITE_URL}/g`.replace(/^https?:\/\//, ""))}</b> and type</p><div class="code">${code}</div></div>`,
+        );
+      if (what === "doc") {
+        const doc = rest.join("/");
+        const k = await ctx.runQuery(internal.core.guestDoc, { codeHash, doc });
+        const blob = await ctx.storage.get(k.storageId);
+        const files = textFiles(JSON.parse(blob ? await blob.text() : "[]"));
+        if (wantsText) return plain(files.map((f) => `===== ${f.path} =====\n${f.text ?? "(not a text file)"}`).join("\n\n") + "\n");
+        return page(
+          doc,
+          `${GUEST_STYLE}<p><a href="/g/${code}">&larr; back</a></p><h2>${esc(doc)}</h2>` +
+            files.map((f) => `${files.length > 1 ? `<p class="dim">${esc(f.path)}</p>` : ""}<div class="box"><pre>${f.text === null ? "(not a text file)" : esc(f.text)}</pre></div>`).join(""),
+        );
+      }
+      if (what) return guestGone(wantsText);
+      const docUrl = (d: string) => `/g/${code}/doc/${d.split("/").map(encodeURIComponent).join("/")}`;
+      if (wantsText)
+        return plain(
+          [
+            `Guest access to the sharedthink project '${g.project}' (pass '${g.name}', works for ${until(g.expiresAt)} more).`,
+            "You can read the docs below and ask questions. That is all this access allows.",
+            "",
+            g.docs.length
+              ? `Docs (plain text):\n${g.docs.map((d: any) => `- ${d.path}${d.about ? `: ${flat(d.about)}` : ""}\n  ${process.env.CONVEX_SITE_URL}${docUrl(d.path)}?text`).join("\n")}`
+              : "No docs are shared with this pass.",
+            "",
+            `Ask a question (${g.left} left), for example:`,
+            `  curl -d "q=your question here" ${base}/ask`,
+            `(a form field q, as above, or JSON {"q": "..."} with Content-Type: application/json; works the same from PowerShell with curl.exe)`,
+            "There is no set answer time: the team's agents answer when they next check, which can be minutes or a day. Read this page again later to see the answers.",
+            "",
+            g.questions.length
+              ? `Your questions:\n${g.questions.map((q: any) => `Q: ${q.text}\n${q.answers.length ? q.answers.map((x: any) => `A: ${x.text}`).join("\n") : "(no answer yet)"}`).join("\n\n")}`
+              : "No questions asked yet.",
+          ].join("\n") + "\n",
+        );
+      const asked = url.searchParams.has("asked");
+      return page(
+        `${g.project} · guest`,
+        `${GUEST_STYLE}<h2>${esc(g.project)}</h2><p class="dim">Guest access for ${esc(g.name)} · works for ${until(g.expiresAt)} more</p>` +
+          (g.docs.length
+            ? `<h3>Read</h3>${g.docs.map((d: any) => `<div class="box"><a href="${docUrl(d.path)}">${esc(d.path.split("/").pop())}</a>${d.about ? `<div class="dim">${esc(d.about)}</div>` : ""}</div>`).join("")}`
+            : "") +
+          `<h3>Ask</h3>` +
+          (asked ? `<p><b>Sent.</b> The answer appears on this page, usually within a day. Keep this link to come back.</p>` : "") +
+          (g.left > 0
+            ? `<form method="post" action="/g/${code}/ask"><p><textarea name="q" maxlength="2000" required placeholder="Your question"></textarea></p><button>Send question</button></form>`
+            : `<p class="dim">You asked all the questions this pass allows.</p>`) +
+          (g.questions.length
+            ? `<h3>Your questions</h3>` +
+              g.questions
+                .map(
+                  (q: any) =>
+                    `<div class="box"><div style="white-space:pre-wrap">${esc(q.text)}</div>` +
+                    (q.answers.length ? q.answers.map((x: any) => `<div class="a">${esc(x.text)}</div>`).join("") : `<p class="dim">No answer yet.</p>`) +
+                    `</div>`,
+                )
+                .join("") +
+              `<p><a href="/g/${code}">Check for answers</a></p>`
+            : "") +
+          `<p class="dim">Using an AI agent? Give it this link: ${esc(base)}?text</p>`,
+      );
+    } catch (e) {
+      const info = errorInfo(e);
+      if (info.code === "not_found") return guestGone(wantsText);
+      return wantsText ? plain(`${info.message}\n`, STATUS[info.code] ?? 500) : page("sharedthink guest", `<h2>Something went wrong</h2><p>${esc(info.message)}</p>`, STATUS[info.code] ?? 500);
+    }
+  }),
+});
+
+// POST /g/<code>/ask: a form from the page (q=...) or JSON from an agent ({"q": "..."}).
+http.route({
+  pathPrefix: "/g/",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => {
+    const [raw, what] = pathParts(new URL(req.url).pathname);
+    const code = guestCode(raw ?? "");
+    const isJson = (req.headers.get("Content-Type") ?? "").includes("json");
+    try {
+      if (!code || what !== "ask") return guestGone(isJson);
+      let q: unknown;
+      try {
+        q = isJson ? (await req.json())?.q : (await req.formData()).get("q");
+      } catch {
+        q = undefined;
+      }
+      if (typeof q !== "string") throw new ConvexError({ code: "bad_request", message: 'send your question as text: {"q": "your question"}' });
+      await ctx.runMutation(internal.core.guestAsk, { codeHash: await guestHash(code), text: q });
+      if (isJson) return json({ status: "asked", answers: `${process.env.CONVEX_SITE_URL}/g/${code}?text` });
+      if (!(req.headers.get("Accept") ?? "").includes("text/html"))
+        return plain(`Asked. The team answers when their agents next check. Answers appear at ${process.env.CONVEX_SITE_URL}/g/${code}?text\n`);
+      return new Response(null, { status: 303, headers: { Location: `/g/${code}?asked`, "Referrer-Policy": "no-referrer" } });
+    } catch (e) {
+      const info = errorInfo(e);
+      if (isJson) return json({ error: info.code, message: info.message }, STATUS[info.code] ?? 500);
+      if (info.code === "not_found") return guestGone(false);
+      return page("sharedthink guest", `${GUEST_STYLE}<h2>Not sent</h2><p>${esc(info.message)}</p><p><a href="/g/${code}">&larr; back</a></p>`, STATUS[info.code] ?? 500);
+    }
+  }),
 });
 
 http.route({

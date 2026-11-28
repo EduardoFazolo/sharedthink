@@ -45,6 +45,11 @@ a one-time code (good for 15 minutes). On the sending machine run `send-securely
 When an agent sends, you give it the code: that is your OK. The file is
 encrypted on the sending machine with a key made from the code; the server relays it once and can't read it.
 
+**Let someone outside the project read a doc and ask a question:** tell your agent "give Ana a guest pass to the
+pricing doc for 24 hours". You get a code, a link and a QR. With it Ana (or her AI agent) can read only those docs and
+ask questions, which land on your board as question cards; your answers show up on her page. No account needed.
+It ends by itself (30 days at most) or when you tell your agent to end it.
+
 `login`: `<server>` is your team's sharedthink server (the invite shows it; after the first login it's saved).
 sharedthink only gets your email. Terminal and browser show the same code: confirm only if they
 match. Same Google account on every machine = same sharedthink account.

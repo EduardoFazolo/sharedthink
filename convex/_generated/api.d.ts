@@ -8,11 +8,13 @@
  * @module
  */
 
+import type * as about from "../about.js";
 import type * as admin from "../admin.js";
 import type * as core from "../core.js";
 import type * as crons from "../crons.js";
 import type * as crypto from "../crypto.js";
 import type * as http from "../http.js";
+import type * as qr from "../qr.js";
 
 import type {
   ApiFromModules,
@@ -21,11 +23,13 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  about: typeof about;
   admin: typeof admin;
   core: typeof core;
   crons: typeof crons;
   crypto: typeof crypto;
   http: typeof http;
+  qr: typeof qr;
 }>;
 
 /**

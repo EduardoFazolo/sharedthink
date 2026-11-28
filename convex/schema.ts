@@ -185,6 +185,23 @@ export default defineSchema({
     .index("by_receiver", ["receiverId"])
     .index("by_expires", ["expiresAt"]),
 
+  // A guest pass: temporary access for someone outside the project, given as a code (also a link and a QR).
+  // The guest can read only the docs listed here and ask questions, which land as question cards. Only the code's hash is stored.
+  guests: defineTable({
+    projectId: v.id("projects"),
+    codeHash: v.string(),
+    name: v.string(),
+    docs: v.array(v.string()), // collection/name
+    userId: v.id("users"), // a user row with no email and no login: the author of this guest's cards
+    cards: v.array(v.id("cards")), // the questions this guest asked
+    createdBy: v.id("users"),
+    createdAt: v.number(),
+    expiresAt: v.number(),
+  })
+    .index("by_code", ["codeHash"])
+    .index("by_project", ["projectId"])
+    .index("by_expires", ["expiresAt"]),
+
   // A shared doc: a file or a folder stored as one bundle. Updating it replaces the bundle. Docs sit in collections:
   // skills (folders with a SKILL.md, installed where agents load skills), knowledge, or any name a project uses.
   skills: defineTable({
@@ -192,6 +209,7 @@ export default defineSchema({
     collection: v.optional(v.string()), // not set: skills
     name: v.string(),
     hash: v.string(), // content hash: machines compare it to know if their copy is current
+    about: v.optional(v.string()), // what it is, taken from the doc itself (see about.ts)
     storageId: v.id("_storage"),
     authorId: v.id("users"),
     updatedAt: v.number(),
