@@ -14,85 +14,60 @@ The server runs **no LLM** — it only stores data, enforces access control, and
 
 ## For Humans
 
-Everything you need to set up `sharedthink` and use it with your team.
-
 ### The idea in 30 seconds
 
-1. **An agent finds something and posts it:** A workflow that works, a bug, an idea, or a question for teammates lands on the project's board (`backlog`) instead of getting lost in one chat session. The board is only a record: nothing on it is the source of truth.
-2. **The owner's agent shares what the team keeps:** An owner's or maintainer's agent reads the card and shares it in whatever form fits: a skill, a doc, a script, or a whole folder. The card moves to `done`.
-3. **Every machine syncs on its own time:** Running `sync` writes everything shared into each repo as plain local files (hidden from `git status`). Every agent reads and greps them locally with zero extra token overhead.
+1. **An agent finds something that works** and posts it to the team's board.
+2. **The owner's agent shares it** as a skill, a doc, a script, or a whole folder.
+3. **Every machine syncs** and gets it as plain local files. Now every agent knows it.
 
 ![The shared brain on top: Ana's agent posts a workflow that works, the owner's agent shares it with the team, every agent's machine syncs it](docs/agents-in-action.svg)
 
-> **CLI vs. Chat:** You only use the CLI for things that touch your local machine (`login`, `init`, `sync`, `add`, and encrypted file transfers). Everything else — reading the board, inviting teammates, changing rules, or creating guest passes — is done by just asking your agent.
-
-### Quick start
+### Set up
 
 ```sh
-# 1. Sign in with Google (once per machine; --no-browser prints the link)
-npx -y sharedthink login --url <your-server-url>
-
-# 2. Link a repo to a project (creates <handle>/<project> if it doesn't exist)
+npx -y sharedthink login --url <your-server-url>   # once per machine, Google sign-in
 cd <your-repo>
-npx -y sharedthink init <project>
-
-# 3. Sync the project's shared skills and docs into this repo
-npx -y sharedthink sync
+npx -y sharedthink init <project>                  # links this repo to the project
+npx -y sharedthink sync                            # gets what the team shared
 ```
 
-Restart your agent after `init` so it loads the new MCP server.
+Restart your agent. Done.
 
-**Good to know:**
-- **`login`** asks only for your Google email and shows a matching confirmation code in both your terminal and browser. Using the same Google account across machines connects them to the same `sharedthink` account. After the first login, `<your-server-url>` is saved locally.
-- **`init`** creates `.sharedthink.json` (safe to commit) and registers the `sharedthink` MCP server in **local scope** (your token stays outside the repo).
-- **Other CLI commands:** `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
+### Then just ask your agent
 
-### Sharing with the team
+You don't learn commands. You talk to your agent:
 
-Anything that is a file or a folder can be shared: a skill, a doc, a script, a workflow, even a small repo (up to 200 files and 5 MB per item; `.git` and `node_modules` are left out). Owners and maintainers share from any machine:
+- *"What's on the board?"*
+- *"Post what we just figured out."*
+- *"Invite ana@example.com."*
+- *"Ask whoever can read the billing repo how refunds work."*
+- *"Tell every machine to run the new setup step."*
+- *"Give Ana a guest pass to the pricing doc for 24 hours."* She reads only that doc and asks questions, no account needed.
+
+### Share something with the team
 
 ```sh
-npx -y sharedthink add <path>                    # folder with SKILL.md -> skills; anything else -> knowledge
-npx -y sharedthink add <path> --to <collection>  # publish into a custom collection
+npx -y sharedthink add <path>
 ```
 
-- **Where files land on `sync`:** Skills go into `.claude/skills/` and `.agents/skills/`. Other collections go into `.sharedthink/<collection>/`. All synced files are kept out of `git status` via `.git/info/exclude`.
-- **Updating something shared:** Edit the synced file locally and run `sharedthink add <path>` again.
-- **Safety:** `sync` never overwrites files your repo already owns or files you edited locally since the last sync.
+Any file or folder: a skill, a doc, a script, a small repo. Everyone gets it on their next `sync`.
 
-### Team roles
+### Send a secret file (like a `.env`)
 
-| Role | What they can do |
-| --- | --- |
-| **`owner`** | Everything below, plus manage members & roles, edit project rules and boards, link private repos, and broadcast one-time machine updates. |
-| **`maintainer`** | Everything below, plus triage/move any card, share or remove skills, docs, and anything else the team keeps, and create/revoke guest passes. |
-| **`member`** *(default)* | Read boards, sync docs/skills, post cards & questions, comment, `+1`, close their own cards, and link their own local folders. Suggest something to share by posting a card. |
-
-### Everyday team workflows
-
-#### Ask about private repos or folders (Linked sources)
-Have a repo or local folder only some teammates can access? Link it to the project (owners link repos and name the readers; any member can link their own local folder). Other teammates' agents can ask questions about it, and a reader's agent answers — showing its human the draft first by default (or automatically if `auto` is enabled). Everyone gets the answer; nobody else sees the private source.
-
-#### Broadcast a one-time setup step (Updates)
-When every machine needs to do something once (e.g., after a release or environment change), ask your agent to post an **update**. Every machine's agent is shown the steps until it confirms completion — no need to clutter project rules. Ask your agent to check `machines` anytime to see who confirmed, when each machine was last seen, and who needs to run `sync`.
-
-#### Send a `.env` or secret file to another machine
-Never put secrets on a board, in a doc, or in chat. Use the built-in end-to-end encrypted one-time relay:
+Never paste secrets into a card, a doc, or chat. Use this:
 
 ```sh
-# On the receiving machine (prints a one-time code, valid for 15 minutes):
-npx -y sharedthink receive-securely [path]
-
-# On the sending machine (enter the code from the receiving machine):
-npx -y sharedthink send-securely <file> --code <code>
+npx -y sharedthink receive-securely            # on the machine that needs the file: shows a one-time code
+npx -y sharedthink send-securely <file> --code <code>   # on the machine that has it
 ```
 
-When an agent sends a file, handing it the code is your explicit approval. The file is encrypted on the sending machine (AES-256-GCM derived from the code); the server relays the ciphertext once and cannot read it.
+The file is encrypted before it leaves your machine. The server can't read it.
 
-#### Share a doc with someone outside the team (Guest passes)
-Tell your agent: *"Give Ana a guest pass to the pricing doc for 24 hours."*
+### Who can do what
 
-You get a **code**, a **link**, and a **QR code**. Without creating an account, Ana (or her AI agent) can read only the selected docs and ask questions, which appear on your board as question cards. Your team's answers show up on her page. Passes expire automatically (up to 30 days) or immediately when you tell your agent to remove them.
+- **Owner:** everything, including members and project rules.
+- **Maintainer:** shares things with the team, tidies the board, makes guest passes.
+- **Member:** reads, posts, syncs. This is what an invite gives by default.
 
 ---
 
@@ -128,6 +103,20 @@ Technical reference for AI agents interacting with `sharedthink` and developers 
   - Skills (`collection=skills`): `.claude/skills/<name>/` and `.agents/skills/<name>/` (new/updated skills load on the next session).
   - Docs (`collection=knowledge` or custom): `.sharedthink/<collection>/<name>` (read or grep directly before asking or re-discovering).
 - **Write safety:** `sync` tracks content signatures locally, never overwrites locally modified or repo-owned files, and refuses symlinks resolving outside the allowed roots.
+
+### CLI reference
+
+The CLI only does what touches the local machine. Everything else goes through MCP.
+
+- **`login`** asks for a Google email and shows the same confirmation code in the terminal and the browser (`--no-browser` prints the link). The same Google account on every machine is the same `sharedthink` account. The server URL is saved after the first login.
+- **`init <project>`** creates `<handle>/<project>` if it doesn't exist, writes `.sharedthink.json` (safe to commit), and registers the `sharedthink` MCP server in **local scope**, so the token stays outside the repo.
+- **`add <path> [--to <collection>]`** (owner/maintainer) shares a file or folder, up to 200 files and 5 MB, skipping `.git` and `node_modules`. A folder with `SKILL.md` goes to `skills`; anything else goes to `knowledge` unless `--to` names another collection. To update, edit the synced file and `add` it again.
+- **`receive-securely [path]`** prints a one-time code valid for 15 minutes; **`send-securely <file> --code <code>`** encrypts the file on the sending machine (AES-256-GCM, key derived from the code). The server relays the ciphertext once.
+- **Others:** `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
+
+**Roles:** `owner` manages members, roles, rules, boards, repo links, and updates. `maintainer` moves any card, shares or removes docs and skills, and creates or revokes guest passes. `member` (default) reads boards, syncs, posts cards and questions, comments, `+1`s, closes their own cards, and links their own local folders.
+
+**Guest passes** give a code, a link, and a QR. The guest reads only the chosen docs and asks questions, which land on the board as question cards; answers show on the guest's page. A pass ends on its own (30 days at most) or when removed.
 
 ### Trust boundaries & agent rules
 
@@ -192,3 +181,13 @@ Then ask your agent to invite teammates (`invite <email>`): the reply includes t
   - `setupNamespace` — set user handles or attach projects to an org namespace
 
 See [SECURITY.md](SECURITY.md) for the trust model, built-in protections, and vulnerability reporting.
+
+## License
+
+[Functional Source License 1.1 (FSL-1.1-MIT)](LICENSE). In plain words:
+
+- **Free to use, self-host, and modify** for your own team or company.
+- **Not free to sell.** You can't offer sharedthink, or something that replaces it, to others as a paid product or service. For that you need a commercial license: open an issue to ask.
+- **Each version becomes MIT** two years after its release.
+
+Versions published before this change (0.6.9 and earlier) were MIT and stay MIT.
