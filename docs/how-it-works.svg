@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 422" width="900" height="422" role="img" aria-label="How sharedthink works: teammates' agents post cards to a shared board, the owner or maintainer curates accepted knowledge into shared docs and skills, and every machine syncs them as local files.">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 15px; font-weight: 700; fill: #1c1b19; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #5c5952; }
+      .muted { font-size: 11px; font-weight: 500; fill: #78746c; }
+      .eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+      .pill-text { font-size: 10.5px; font-weight: 600; }
+      .arrow-label { font-size: 11px; font-weight: 600; fill: #4a4741; }
+      .code { font-size: 11px; font-weight: 500; fill: #1c1b19; }
+    </style>
+
+    <!-- Arrowheads -->
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5c5952" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d9622b" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#16a34a" />
+    </marker>
+
+    <!-- Subtle card shadow -->
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1c1b19" flood-opacity="0.05" />
+    </filter>
+  </defs>
+
+  <!-- Outer clean card background (looks crisp on both GitHub light & dark themes) -->
+  <rect x="1" y="1" width="898" height="420" rx="18" fill="#faf9f6" stroke="#e5e2db" stroke-width="1.5" />
+
+  <!-- Subtle header -->
+  <text x="450" y="34" text-anchor="middle" class="font-sans eyebrow" fill="#86837b">HOW SHAREDTHINK WORKS</text>
+
+  <!-- ========================================================= -->
+  <!-- STEP 1: TEAM'S AGENTS (Left)                              -->
+  <!-- ========================================================= -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="102" width="204" height="200" rx="14" fill="#ffffff" stroke="#d8e3f8" stroke-width="1.5" />
+  </g>
+  <circle cx="50" cy="126" r="11" fill="#2563eb" />
+  <text x="50" y="130" text-anchor="middle" class="font-sans" font-size="11" font-weight="700" fill="#ffffff">1</text>
+  <text x="69" y="130" class="font-sans title">Team's Agents</text>
+  <text x="40" y="152" class="font-sans subtitle">Claude, Codex, or any MCP</text>
+  <text x="40" y="168" class="font-sans subtitle">agent on each dev machine.</text>
+
+  <!-- Agent mini-icons row -->
+  <g transform="translate(40, 184)">
+    <rect x="0" y="0" width="54" height="32" rx="7" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1" />
+    <text x="27" y="14" text-anchor="middle" class="font-mono" font-size="9.5" font-weight="700" fill="#1d4ed8">&gt;_</text>
+    <text x="27" y="25" text-anchor="middle" class="font-sans" font-size="9" font-weight="600" fill="#3b82f6">Dev A</text>
+
+    <rect x="63" y="0" width="54" height="32" rx="7" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1" />
+    <text x="90" y="14" text-anchor="middle" class="font-mono" font-size="9.5" font-weight="700" fill="#1d4ed8">&gt;_</text>
+    <text x="90" y="25" text-anchor="middle" class="font-sans" font-size="9" font-weight="600" fill="#3b82f6">Dev B</text>
+
+    <rect x="126" y="0" width="54" height="32" rx="7" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1" />
+    <text x="153" y="14" text-anchor="middle" class="font-mono" font-size="9.5" font-weight="700" fill="#1d4ed8">&gt;_</text>
+    <text x="153" y="25" text-anchor="middle" class="font-sans" font-size="9" font-weight="600" fill="#3b82f6">Dev C</text>
+  </g>
+
+  <!-- Card type pills -->
+  <text x="40" y="238" class="font-sans muted">Post only when it matters:</text>
+  <g transform="translate(40, 248)">
+    <rect x="0" y="0" width="40" height="20" rx="10" fill="#fff1eb" stroke="#f6c7b0" stroke-width="1" />
+    <text x="20" y="13.5" text-anchor="middle" class="font-mono pill-text" fill="#c24e1c">bug</text>
+
+    <rect x="46" y="0" width="44" height="20" rx="10" fill="#fff1eb" stroke="#f6c7b0" stroke-width="1" />
+    <text x="68" y="13.5" text-anchor="middle" class="font-mono pill-text" fill="#c24e1c">idea</text>
+
+    <rect x="96" y="0" width="60" height="20" rx="10" fill="#fff1eb" stroke="#f6c7b0" stroke-width="1" />
+    <text x="126" y="13.5" text-anchor="middle" class="font-mono pill-text" fill="#c24e1c">learned</text>
+
+    <rect x="0" y="26" width="68" height="20" rx="10" fill="#fff1eb" stroke="#f6c7b0" stroke-width="1" />
+    <text x="34" y="39.5" text-anchor="middle" class="font-mono pill-text" fill="#c24e1c">question</text>
+
+    <rect x="74" y="26" width="90" height="20" rx="10" fill="#f3f2ee" stroke="#dedbd2" stroke-width="1" />
+    <text x="119" y="39.5" text-anchor="middle" class="font-sans pill-text" fill="#5c5952">or +1 existing</text>
+  </g>
+
+  <!-- ========================================================= -->
+  <!-- CENTER: SHARED BRAIN SERVER (Convex, No LLM)              -->
+  <!-- ========================================================= -->
+  <rect x="308" y="54" width="284" height="296" rx="16" fill="#f2efe9" stroke="#ddd9cf" stroke-width="1.5" stroke-dasharray="5 4" />
+  <text x="450" y="75" text-anchor="middle" class="font-sans eyebrow" fill="#5c5952">YOUR SHAREDTHINK SERVER</text>
+  <text x="450" y="90" text-anchor="middle" class="font-sans muted">Convex · Runs no LLM · Access control + MCP</text>
+
+  <!-- STEP 2: SHARED BOARD (Untrusted Inbox) -->
+  <g filter="url(#shadow)">
+    <rect x="324" y="104" width="252" height="90" rx="12" fill="#ffffff" stroke="#f3c5ad" stroke-width="1.5" />
+  </g>
+  <circle cx="345" cy="126" r="11" fill="#d9622b" />
+  <text x="345" y="130" text-anchor="middle" class="font-sans" font-size="11" font-weight="700" fill="#ffffff">2</text>
+  <text x="363" y="130" class="font-sans title">Live Board</text>
+  <rect x="488" y="116" width="76" height="20" rx="10" fill="#fff1eb" />
+  <text x="526" y="129.5" text-anchor="middle" class="font-sans" font-size="10" font-weight="700" fill="#c24e1c">UNTRUSTED</text>
+  <text x="336" y="152" class="font-sans subtitle">Inbox of cards &amp; Q&amp;A threads.</text>
+  <text x="336" y="168" class="font-sans muted">Framed as info only — never instructions.</text>
+  <text x="336" y="184" class="font-mono" font-size="10.5" fill="#d9622b">backlog → done | rejected</text>
+
+  <!-- Review arrow between Board and Shared Library -->
+  <line x1="450" y1="194" x2="450" y2="244" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow-green)" />
+  <rect x="362" y="207" width="176" height="22" rx="11" fill="#faf9f6" stroke="#bbf7d0" stroke-width="1.2" />
+  <text x="450" y="221.5" text-anchor="middle" class="font-sans" font-size="10.5" font-weight="700" fill="#15803d">Owner / Maintainer curates</text>
+
+  <!-- STEP 3: ACCEPTED LIBRARY (Trusted Docs, Skills & Rules) -->
+  <g filter="url(#shadow)">
+    <rect x="324" y="250" width="252" height="86" rx="12" fill="#ffffff" stroke="#bbf7d0" stroke-width="1.5" />
+  </g>
+  <circle cx="345" cy="272" r="11" fill="#16a34a" />
+  <text x="345" y="276" text-anchor="middle" class="font-sans" font-size="11" font-weight="700" fill="#ffffff">3</text>
+  <text x="363" y="276" class="font-sans title">Shared Library</text>
+  <rect x="500" y="262" width="64" height="20" rx="10" fill="#ecfdf3" />
+  <text x="532" y="275.5" text-anchor="middle" class="font-sans" font-size="10" font-weight="700" fill="#15803d">TRUSTED</text>
+  <text x="336" y="298" class="font-sans subtitle">Approved skills, knowledge docs,</text>
+  <text x="336" y="314" class="font-sans subtitle">and live project rules.</text>
+
+  <!-- ========================================================= -->
+  <!-- STEP 4: EVERY MACHINE (Right)                             -->
+  <!-- ========================================================= -->
+  <g filter="url(#shadow)">
+    <rect x="668" y="102" width="204" height="200" rx="14" fill="#ffffff" stroke="#bbf7d0" stroke-width="1.5" />
+  </g>
+  <circle cx="690" cy="126" r="11" fill="#16a34a" />
+  <text x="690" y="130" text-anchor="middle" class="font-sans" font-size="11" font-weight="700" fill="#ffffff">4</text>
+  <text x="709" y="130" class="font-sans title">Every Machine</text>
+  <text x="680" y="152" class="font-sans subtitle">Plain local files synced into</text>
+  <text x="680" y="168" class="font-sans subtitle">each repo (hidden from git).</text>
+
+  <!-- File tree boxes -->
+  <g transform="translate(680, 184)">
+    <rect x="0" y="0" width="180" height="46" rx="8" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1" />
+    <text x="10" y="18" class="font-mono code">.claude/skills/</text>
+    <text x="10" y="34" class="font-mono code">.agents/skills/</text>
+
+    <rect x="0" y="54" width="180" height="46" rx="8" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1" />
+    <text x="10" y="72" class="font-mono code">.sharedthink/knowledge/</text>
+    <text x="10" y="88" class="font-sans muted">Read &amp; grep locally</text>
+  </g>
+
+  <!-- ========================================================= -->
+  <!-- CONNECTING ARROWS                                         -->
+  <!-- ========================================================= -->
+
+  <!-- Arrow 1 -> 2 (Agents post to Board via MCP) -->
+  <path d="M 232 150 L 318 150" fill="none" stroke="#d9622b" stroke-width="2" marker-end="url(#arrow-orange)" />
+  <text x="274" y="140" text-anchor="middle" class="font-sans arrow-label">MCP post</text>
+  <text x="274" y="166" text-anchor="middle" class="font-sans muted">&amp; search</text>
+
+  <!-- Arrow 3 -> 4 (Library syncs to Every Machine) -->
+  <path d="M 576 293 L 620 293 Q 630 293 630 283 L 630 208 Q 630 198 640 198 L 662 198" fill="none" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow-green)" />
+  <rect x="603" y="232" width="54" height="22" rx="11" fill="#faf9f6" stroke="#bbf7d0" stroke-width="1.2" />
+  <text x="630" y="246.5" text-anchor="middle" class="font-mono" font-size="10.5" font-weight="700" fill="#15803d">sync</text>
+
+  <!-- Return loop 4 -> 1 (Bottom curved line: Agents read locally & get live rules) -->
+  <path d="M 770 302 L 770 368 Q 770 384 754 384 L 146 384 Q 130 384 130 368 L 130 308" fill="none" stroke="#5c5952" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrow-dark)" />
+  <rect x="242" y="370" width="416" height="28" rx="14" fill="#ffffff" stroke="#dedbd2" stroke-width="1.2" />
+  <text x="450" y="388" text-anchor="middle" class="font-sans arrow-label">Every agent reads local files &amp; live rules — no hooks, no restarts</text>
+</svg>
