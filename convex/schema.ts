@@ -61,6 +61,8 @@ export default defineSchema({
     userId: v.id("users"),
     key: v.string(), // the machine's token row, or u:<user> for the first token of an old account
     name: v.optional(v.string()), // what the agent called this machine when it confirmed an update
+    app: v.optional(v.string()), // the agent app and its version, as it said when it last connected (e.g. claude-code 2.1.3)
+    cli: v.optional(v.string()), // the sharedthink CLI version that last ran sync here
     since: v.number(), // when this machine logged in
     seenAt: v.number(),
     syncedAt: v.optional(v.number()),

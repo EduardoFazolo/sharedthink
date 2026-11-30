@@ -11,7 +11,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.7.0";
+const VERSION = "0.8.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "9";
 const LOGIN_MINUTES = 10;
@@ -225,7 +225,7 @@ const ops: Record<string, Op> = {
   // What the CLI's sync writes, and where. `skills` is all an older CLI reads; `docs` are the other collections.
   sync: async (ctx, t, b) => {
     const all = await ctx.runQuery(internal.core.listSkills, { tokenHash: need(t), project: String(b.project) });
-    await ctx.runMutation(internal.core.machineSeen, { tokenHash: need(t), project: String(b.project), synced: true });
+    await ctx.runMutation(internal.core.machineSeen, { tokenHash: need(t), project: String(b.project), synced: true, cli: typeof b.cli === "string" ? b.cli : undefined });
     return {
       dirs: SKILL_DIRS,
       skills: all.filter((k: any) => k.collection === "skills"),
@@ -693,12 +693,13 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
           lines.push(
             `- ${m.name}${x.name ? ` / ${x.name}` : ""}: seen ${age(x.seenAt)} ago, ` +
               (x.syncedAt ? `synced ${age(x.syncedAt)} ago${x.stale ? " (docs changed since: needs sync)" : ""}` : "never synced") +
+              (x.app || x.cli ? ` [${[x.app ? flat(x.app) : "", x.cli ? `sharedthink CLI ${flat(x.cli)}` : ""].filter(Boolean).join(", ")}]` : "") +
               (x.update === "done" ? `, update done ${age(x.doneAt)} ago` : x.update === "pending" ? ", UPDATE NOT DONE" : x.update === "new" ? ", logged in after the update" : ""),
           );
         }
       }
       const foot = !r.update ? "" : pending ? `\n${pending} machine(s) still have to do the update. They are told on every new session.` : "\nEvery machine seen so far did the update: close it with update_close.";
-      return `${head}\n${lines.join("\n")}${foot}\n(A machine is one login. Seen and synced times are noted by the server; machines appear here after their first call.)`;
+      return `${head}\n${lines.join("\n")}${foot}\n(A machine is one login. Seen and synced times are noted by the server; machines appear here after their first call. In brackets: the agent app and CLI version each machine last reported. This server is sharedthink ${VERSION}.)`;
     }
     case "update_set": {
       const r = await ops["update/set"](ctx, t, { ...P, text: a.text });
@@ -990,8 +991,11 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
   const sessionVersion = sidHead?.[1];
   const scopedSid = validSid && t ? `${project}:${t.slice(0, 16)}:${validSid}` : null;
   // Note that this machine is alive, at most once an hour. Never fails the call.
-  if (access?.touch && t && (msg.method === "initialize" || msg.method === "tools/call"))
-    await ctx.runMutation(internal.core.machineSeen, { tokenHash: t, project }).catch(() => null);
+  // A new session also says which agent app it is and its version, so the owner can see who runs what.
+  const client = msg.method === "initialize" ? msg.params?.clientInfo : null;
+  const app = client && typeof client.name === "string" ? `${client.name} ${typeof client.version === "string" ? client.version : ""}`.trim() : undefined;
+  if (access && t && (app || (access.touch && (msg.method === "initialize" || msg.method === "tools/call"))))
+    await ctx.runMutation(internal.core.machineSeen, { tokenHash: t, project, app }).catch(() => null);
 
 
   switch (msg.method) {

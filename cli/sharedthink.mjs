@@ -12,6 +12,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+// This CLI's version, sent with sync so a project owner can see which version each machine runs.
+const CLI_VERSION = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+  } catch {
+    return undefined;
+  }
+})();
+
 const HOME = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthink");
 const CONFIG = path.join(HOME, "config.json");
 const LINK_FILE = ".sharedthink.json";
@@ -305,7 +314,7 @@ async function syncSkills(slug, { quiet = false } = {}) {
   // A synced file someone changed here is kept: their edit isn't lost to a teammate's update or removal.
   const edited = (key, target) => sigs[key] && fs.existsSync(target) && signature(target) !== sigs[key];
   const manOf = (d) => (ALLOWED_DIRS.includes(d) ? mans.skills : mans.docs);
-  const res = await api("sync", { project: slug });
+  const res = await api("sync", { project: slug, cli: CLI_VERSION });
   // Every doc with every place it goes: a skill into each skill folder, any other doc into .sharedthink/<collection>/.
   const wanted = [];
   for (const k of res.skills ?? []) {

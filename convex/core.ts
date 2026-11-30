@@ -484,8 +484,11 @@ const machineName = (n?: string) => n?.trim().replace(/[^\w .-]/g, "").slice(0, 
 
 // Notes that this machine was here (and, from the CLI, that it just ran sync). Never fails a call.
 export const machineSeen = internalMutation({
-  args: { tokenHash: v.string(), project: v.string(), synced: v.optional(v.boolean()) },
+  args: { tokenHash: v.string(), project: v.string(), synced: v.optional(v.boolean()), app: v.optional(v.string()), cli: v.optional(v.string()) },
   handler: async (ctx, a): Promise<null> => {
+    // Versions are what the client says about itself: shown to the owner, never trusted for anything.
+    const said = (x?: string) => (x ? x.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 60) || undefined : undefined);
+    const versions = { ...(said(a.app) ? { app: said(a.app) } : {}), ...(said(a.cli) ? { cli: said(a.cli) } : {}) };
     const me = await machineOf(ctx, a.tokenHash);
     const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", a.project)).unique();
     if (!me || !p) return null;
@@ -493,8 +496,8 @@ export const machineSeen = internalMutation({
     if (!m) return null;
     const now = Date.now();
     const row = await machineRow(ctx, p._id, me.key);
-    if (row) await ctx.db.patch(row._id, { seenAt: now, ...(a.synced ? { syncedAt: now } : {}) });
-    else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, seenAt: now, ...(a.synced ? { syncedAt: now } : {}) });
+    if (row) await ctx.db.patch(row._id, { seenAt: now, ...(a.synced ? { syncedAt: now } : {}), ...versions });
+    else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, seenAt: now, ...(a.synced ? { syncedAt: now } : {}), ...versions });
     return null;
   },
 });
@@ -592,6 +595,8 @@ export const listMachines = internalQuery({
               since: r.since,
               seenAt: r.seenAt,
               syncedAt: r.syncedAt,
+              app: r.app,
+              cli: r.cli,
               // Docs or skills changed after this machine's last sync.
               stale: docsAt > 0 && (r.syncedAt ?? 0) < docsAt,
               update: !up ? null : r.since >= up.at ? "new" : (r.done ?? 0) >= up.n ? "done" : "pending",
