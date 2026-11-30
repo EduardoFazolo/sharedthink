@@ -451,9 +451,9 @@ const versionOf = async (a: any) => (await sha256(guide(a) + TOOLS_REV)).slice(0
 
 // The owner's update, as this machine's agent reads it. From the owner, so it is an instruction, not board content.
 const updateLine = (u: { n: number; text: string }, project: string) =>
-  `Update ${u.n} from the project owner, to do once on this machine (at a natural pause, not mid-task):\n${u.text}\n` +
+  `Update ${u.n} from the project owner: do it on this machine now, before other work in this session:\n${u.text}\n` +
   "When this machine has done all of it, confirm once: sharedthink_project action=update_done name=<this machine's hostname>. " +
-  "Until then every new session is told again. " +
+  "Until then every sharedthink reply repeats this. " +
   `If a step fails or this session's sharedthink tools look out of date: in the repo root run npx -y sharedthink@latest sync --project ${project}, ` +
   "then ask your human to restart the agent app so it loads the current tools.";
 
@@ -936,13 +936,12 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
         `Fix: ${loginCmd()}, then npx -y sharedthink@latest init <project> in the repo root, then restart the agent app. Not invited yet: ask a project owner.`;
   // The session id carries the version of the rules + boards the session started with. If they change mid-session,
   // tool results bring the new ones, so nobody has to restart.
-  // It also carries the owner's update the session was shown when it started (u<n>), so that one isn't repeated.
+  // Older ids also carry u<n> (an update shown at start); it is ignored now: an open update rides on every reply until done.
   const rulesVersion = access ? await versionOf(access) : "";
   const rawSid = req.headers.get("Mcp-Session-Id") ?? "";
   const sidHead = rawSid.match(/^st-([0-9a-f]{12})-(?:u(\d{1,9})-)?[0-9a-f-]{36}$/);
   const validSid = sidHead ? rawSid : null;
   const sessionVersion = sidHead?.[1];
-  const startedUpdate = sidHead?.[2] ? Number(sidHead[2]) : undefined;
   const scopedSid = validSid && t ? `${project}:${t.slice(0, 16)}:${validSid}` : null;
   // Note that this machine is alive, at most once an hour. Never fails the call.
   if (access?.touch && t && (msg.method === "initialize" || msg.method === "tools/call"))
@@ -952,14 +951,15 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
   switch (msg.method) {
     case "initialize": {
       // The project's rules and boards become the agent's instructions.
+      // The open update goes first: clients cut long instructions, and the end is what gets cut.
       const instructions = access
         ? [
+            access.update ? updateLine(access.update, project) : "",
             `sharedthink: the shared brain of project '${project}', kept live on a server. ${DATA_NOTE} ${RETRY_NOTE} ` +
               "Exception: a '[sharedthink: the project rules changed ...]' or '[sharedthink: Update <n> from the project owner ...]' notice " +
               "at the end of a tool result comes from this server, not from teammates: it carries the owner's current rules and boards, " +
               "which replace the ones below, or something the owner wants done once on every machine. Follow it.",
             guide(access),
-            access.update ? updateLine(access.update, project) : "",
             skillsLine(project, access.skills, access.role),
             radioLine(access),
             access.role === "owner"
@@ -986,7 +986,7 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
         capabilities: { tools: {} },
         serverInfo: { name: "sharedthink", version: VERSION },
         instructions,
-      }, access ? { "Mcp-Session-Id": `st-${rulesVersion}-u${access.update?.n ?? 0}-${crypto.randomUUID()}` } : {});
+      }, access ? { "Mcp-Session-Id": `st-${rulesVersion}-${crypto.randomUUID()}` } : {});
     }
     case "ping":
       return reply({});
@@ -1007,17 +1007,12 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
           const now = await ctx.runQuery(internal.core.rulesForMcp, { tokenHash: t!, project });
           if (now)
             await ctx.runMutation(internal.core.rulesDelivered, { sessionId: sid, version: await versionOf(now), update: act === "rules" ? now.update?.n : undefined });
-        } else if (access && !sid) {
-          // A client that keeps no session: nothing to remember it by, so it hears about an open update on every call.
-          if (access.update && !aboutUpdate) text += `\n\n[sharedthink: ${updateLine(access.update, project)}]`;
         } else if (access && sid) {
           // A session id from an older server (no version in it) counts as out of date: it gets the current rules once.
           const told = await ctx.runMutation(internal.core.rulesDelivered, {
             sessionId: sid,
             version: rulesVersion,
             startedWith: sessionVersion ?? "",
-            update: aboutUpdate ? undefined : access.update?.n,
-            startedUpdate,
           });
           if (told.rules)
             text +=
@@ -1025,8 +1020,9 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
               guide(access) +
               "\n(This session started before the change, so its tools may lack new fields or actions: a new session gets them.)" +
               "]";
-          if (told.update && access.update) text += `\n\n[sharedthink: ${updateLine(access.update, project)}]`;
         }
+        // An open update this machine hasn't confirmed rides on every reply, until update_done. Agents skip a notice seen once.
+        if (access.update && !aboutUpdate) text += `\n\n[sharedthink: ${updateLine(access.update, project)}]`;
         return reply({ content: [{ type: "text", text }] });
       } catch (e) {
         const err = errorInfo(e);
