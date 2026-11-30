@@ -158,10 +158,11 @@ const ops: Record<string, Op> = {
     return r.status === "approved" ? { ...r, token } : r;
   },
 
-  rules: (ctx, t, b) =>
-    typeof b.set === "string"
-      ? ctx.runMutation(internal.core.setRules, { tokenHash: need(t), project: String(b.project), rules: b.set })
-      : ctx.runQuery(internal.core.getRules, { tokenHash: need(t), project: String(b.project) }),
+  rules: async (ctx, t, b) => {
+    if (typeof b.set === "string") return ctx.runMutation(internal.core.setRules, { tokenHash: need(t), project: String(b.project), rules: b.set });
+    await ctx.runMutation(internal.core.acceptInvite, { tokenHash: need(t), project: String(b.project) });
+    return ctx.runQuery(internal.core.getRules, { tokenHash: need(t), project: String(b.project) });
+  },
 
   read: (ctx, t, b) =>
     ctx.runQuery(internal.core.readCards, {
@@ -784,9 +785,7 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
       if (a.role === "owner") throw new ConvexError({ code: "bad_request", message: "invite as member or maintainer" });
       const r = await ops.invite(ctx, t, { ...P, email: a.email, role: a.role });
       if (r.already) return `${r.email} is already in the project (${r.role}); use set_role to change their role`;
-      return r.added
-        ? `${r.email} is now in the project (${r.role})`
-        : `invited ${r.email} as ${r.role}: they're in once they run '${loginCmd()}' with that Google account, then 'npx -y sharedthink@latest init ${project}' in the repo root`;
+      return `invited ${r.email} as ${r.role}: they're in once they run '${loginCmd()}' with that Google account, then 'npx -y sharedthink@latest init ${project}' in the repo root`;
     }
     case "set_role": {
       const r = await ops["role/set"](ctx, t, { ...P, name: a.email ?? a.name, role: a.role });

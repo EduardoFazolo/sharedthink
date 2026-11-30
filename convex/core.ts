@@ -48,10 +48,22 @@ export const HANDLE_RULE = "handle/org: lowercase letters, digits, dashes (max 4
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}(\/[a-z0-9][a-z0-9-]{0,39})?$/;
 export const SLUG_RULE = "project name: lowercase letters, digits, dashes, optionally <handle-or-org>/<name> (e.g. acme/web)";
 
+// Names nobody can take as a handle or org.
+const RESERVED = new Set(["admin", "api", "auth", "g", "help", "mcp", "root", "security", "sharedthink", "support", "www"]);
+
+// A namespace is taken by a user's handle, an org, or projects that still live under it (a handle someone renamed away
+// from keeps its projects, so nobody else can move in next to them). ignoreUserId: that user's own handle and projects.
 async function namespaceTaken(ctx: QueryCtx, slug: string, ignoreUserId?: Id<"users">) {
+  if (RESERVED.has(slug)) return true;
   const u = await ctx.db.query("users").withIndex("by_handle", (q) => q.eq("handle", slug)).unique();
   if (u && u._id !== ignoreUserId) return true;
-  return !!(await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", slug)).unique());
+  if (await ctx.db.query("orgs").withIndex("by_slug", (q) => q.eq("slug", slug)).unique()) return true;
+  // "/" sorts right before "0", so this range is every slug that starts with "<slug>/".
+  const inside = await ctx.db.query("projects").withIndex("by_slug", (q) => q.gte("slug", `${slug}/`).lt("slug", `${slug}0`)).first();
+  if (!inside) return false;
+  if (!ignoreUserId) return true;
+  const own = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", inside._id).eq("userId", ignoreUserId)).unique();
+  return own?.role !== "owner";
 }
 
 // Every user gets a personal handle (like a GitHub username) that owns <handle>/*.
@@ -188,11 +200,21 @@ export const orgAddMember = internalMutation({
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
     const { org } = await orgMembership(ctx, user, a.org, true);
+    // Only people who already joined one of your projects (they accepted that invite), so nobody gets pulled into a
+    // stranger's org, and the answer doesn't tell whether an email has an account.
+    const nope = () => fail("not_found", `'${a.email}' isn't in any of your projects yet: invite them to a project first, then add them to the org`);
     const target = await userByEmail(ctx, a.email);
-    if (!target || target.disabled) fail("not_found", `no active user '${a.email}' on this server (invite them to a project first)`);
+    if (!target || target.disabled) return nope();
+    const mine = new Set((await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", user._id)).collect()).map((m) => m.projectId));
+    const theirs = await ctx.db.query("members").withIndex("by_user", (q) => q.eq("userId", target._id)).collect();
+    if (!theirs.some((m) => mine.has(m.projectId))) return nope();
     const role = a.role ?? "member";
     const existing = await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id).eq("userId", target._id)).unique();
     if (existing) {
+      if (existing.role === "owner" && role !== "owner") {
+        const owners = (await ctx.db.query("orgMembers").withIndex("by_org_user", (q) => q.eq("orgId", org._id)).collect()).filter((r) => r.role === "owner");
+        if (owners.length <= 1) fail("bad_request", "an org needs at least one owner: make someone else owner first");
+      }
       await ctx.db.patch(existing._id, { role });
       return { org: org.slug, email: target.email ?? target.name, role, status: "updated" };
     }
@@ -260,7 +282,8 @@ async function addMember(ctx: MutationCtx, projectId: Id<"projects">, userId: Id
   return { role, already: false };
 }
 
-// Invite by email. If they already have an account they're in right away, otherwise on their first login.
+// Invite by email. Nobody is ever put in a project by someone else: the invite waits until that person runs
+// init <project> (acceptInvite). The answer is the same whether or not the email has an account.
 export const createInvite = internalMutation({
   args: { tokenHash: v.string(), project: v.string(), email: v.string(), role: v.optional(v.union(v.literal("maintainer"), v.literal("member"))) },
   handler: async (ctx, a) => {
@@ -271,9 +294,8 @@ export const createInvite = internalMutation({
     if (!EMAIL.test(email)) fail("bad_request", "that doesn't look like an email");
     const target = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).unique();
     if (target) {
-      if (target.disabled) fail("forbidden", `${email}'s account is disabled on this server`);
-      const res = await addMember(ctx, project._id, target._id, role);
-      return { project: project.slug, email, role: res.role, added: true, already: res.already };
+      const m = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", project._id).eq("userId", target._id)).unique();
+      if (m) return { project: project.slug, email, role: m.role, added: true, already: true };
     }
     const pending = await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect();
     const existing = pending.find((i) => i.projectId === project._id);
@@ -384,10 +406,6 @@ export const loginConfirm = internalMutation({
       user = (await ctx.db.get(id))!;
     } else if (!user.googleSub) await ctx.db.patch(user._id, { googleSub: l.sub });
     if (!user.handle) await ensureHandle(ctx, user);
-    for (const inv of await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", email)).collect()) {
-      await addMember(ctx, inv.projectId, user._id, inv.role ?? "member");
-      await ctx.db.delete(inv._id);
-    }
     await ctx.db.patch(l._id, { status: "approved", userId: user._id });
     return { email };
   },
@@ -403,6 +421,21 @@ export const loginPoll = internalMutation({
     await ctx.db.insert("tokens", { userId: l.userId!, tokenHash: a.newTokenHash, createdAt: Date.now() });
     await ctx.db.patch(l._id, { status: "done" });
     return { status: "approved" as const, email: l.email! };
+  },
+});
+
+// Joining is the invitee's own step: init <project> reads the rules, and an invite waiting for this email joins first.
+export const acceptInvite = internalMutation({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }) => {
+    const user = await userFromToken(ctx, tokenHash);
+    if (!user.email) return;
+    const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", project.trim().toLowerCase())).unique();
+    if (!p) return;
+    const inv = (await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", user.email!)).collect()).find((i) => i.projectId === p._id);
+    if (!inv) return;
+    await addMember(ctx, p._id, user._id, inv.role ?? "member");
+    await ctx.db.delete(inv._id);
   },
 });
 
@@ -1521,6 +1554,9 @@ const GUEST_NOTE = (name: string, docs: string[]) =>
 async function guestByCode(ctx: QueryCtx, codeHash: string) {
   const g = await ctx.db.query("guests").withIndex("by_code", (q) => q.eq("codeHash", codeHash)).unique();
   if (!g || g.expiresAt < Date.now()) fail("not_found", "this code is wrong, expired, or was removed");
+  // A pass stops working when the person who made it leaves the project or is no longer a maintainer.
+  const maker = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", g.projectId).eq("userId", g.createdBy)).unique();
+  if (!maker || ROLE_RANK[maker.role] < ROLE_RANK.maintainer) fail("not_found", "this code is wrong, expired, or was removed");
   return g;
 }
 

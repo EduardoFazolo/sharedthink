@@ -687,26 +687,38 @@ function decryptDrop(p, key, id) {
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
-if (!cmd || !commands[cmd]) {
+const wantsHelp = rest.includes("--help") || rest.includes("-h");
+if (!cmd || !commands[cmd] || wantsHelp) {
   console.log(`sharedthink: a team's shared brain for agents
 
-  login --url <server> [--no-browser]   log in with Google (once per machine; --url only the first time)
-  whoami                                show your account, handle, orgs, and projects
-  projects                              list projects your account belongs to
-  handle <name>                         claim or change your personal handle (<handle>/<project>)
-  org <list|create|info|add|rm>         manage organizations (<org>/<project>)
-  receive-securely [path] [--force]     wait for a file (e.g. .env) from another machine; shows a one-time code
-  send-securely <file> --code <code>    encrypt a file and send it there, with the code the receiver shows
-  logout [--url <server>]               revoke this machine's token and remove it locally
-  rotate [--url <server>]               replace this machine's token immediately
-  init <project>                        link this repo to a project (creates <handle>/<name> or <org>/<name> if new)
+Start here (once per machine, then once per repo):
+  login --url <server>                  log in with Google. Whoever invited you gives you the server address.
+                                        (--url only the first time; --no-browser prints the link instead of opening it)
+  init <project>                        run it in the repo root. It joins the project you were invited to (this is how
+                                        you accept an invite), connects your agent and downloads the shared skills and docs.
+                                        A name that doesn't exist yet creates the project, and you own it.
+  Then restart your agent. Everything else is done by asking it: boards, cards, questions, invite, roles, rules, members...
+
+Day to day:
   sync                                  install or update the project's shared skills and docs in this repo
   add <file or folder>                  share it with the project (owner/maintainer): a folder with SKILL.md is a skill,
                                         anything else is a knowledge doc (--to <collection> for another one)
 
-  Everything else is done by asking your agent: boards, cards, questions, invite, set_role, link, rules, members...
+Move a secret file (a .env) between machines:
+  receive-securely [path] [--force]     on the machine that gets the file: shows a one-time code and waits
+  send-securely <file> --code <code>    on the machine that has the file: encrypts it and sends it there
+
+Your account:
+  whoami                                your account, handle, orgs and projects
+  projects                              the projects you belong to
+  handle <name>                         claim or change your handle (your projects are <handle>/<project>)
+  org <list|create|info|add|rm>         organizations (their projects are <org>/<project>)
+
+This machine:
+  logout [--url <server>]               revoke this machine's login and remove it here
+  rotate [--url <server>]               replace this machine's login token now
 
   server: ${savedUrl() || "not set: sharedthink login --url <server>"}  (override with SHAREDTHINK_URL)`);
-  process.exit(cmd ? 1 : 0);
+  process.exit(cmd && !wantsHelp && cmd !== "help" && cmd !== "--help" && cmd !== "-h" ? 1 : 0);
 }
 commands[cmd](parseArgs(rest)).catch((e) => die(e.message));

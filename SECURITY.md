@@ -10,6 +10,7 @@ sharedthink syncs shared instructions, docs, and skills across a team's machines
 
 ## Built-in Protections
 
+- **Isolation between users:** Nobody is put in a project or org by someone else. An invite waits until the invitee runs `init <project>` themselves, and the reply never says whether an email has an account. Orgs only take people who already joined one of your projects. A handle or org name can't be taken while someone else's projects still live under it. A guest pass stops working when the person who made it leaves the project or stops being a maintainer.
 - **Authentication:** Device-style Google OAuth with separate hashed `state`, `poll`, and `confirm` secrets, visual code confirmation, `aud`/`iss`/`exp`/`email_verified` checks, and Google `sub` pinning. Sign-up is invite-only by default (`ADMIN_EMAIL` bootstraps the first account).
 - **Tokens:** 256-bit random tokens stored hashed server-side and `0600` per-server locally. Supports `sharedthink logout`, `sharedthink rotate`, and server-side offboarding via `npx convex run --prod admin:revokeUser '{"email":"..."}'`.
 - **CLI filesystem safety:** `sync` only writes inside `.claude/skills/`, `.agents/skills/`, and `.sharedthink/<collection>/`, refuses symlinks resolving outside those roots (including `.git/`), and never overwrites repo-owned or locally edited files.
