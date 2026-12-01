@@ -18,6 +18,8 @@ const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const DOCS_DIR = ".sharedthink"; // every other collection: .sharedthink/<collection>/<name>
 // How someone new logs in to this server. The CLI has no built-in server: the address comes from here.
+// The website people log in from and see their dashboard on (https://...). Not set: this server has none.
+const webOrigin = () => (process.env.WEB_ORIGIN ?? "").trim().replace(/\/+$/, "");
 const loginCmd = () => `npx -y sharedthink@latest login --url ${process.env.CONVEX_SITE_URL}`;
 
 // "1h", "90m", "2d" or a date -> a time in ms.
@@ -127,7 +129,10 @@ const ops: Record<string, Op> = {
   logout: (ctx, t) => ctx.runMutation(internal.core.logout, { tokenHash: need(t) }),
 
   // Terminal: start a login. Opens `url` in the browser, then polls with `secret`.
-  "login/start": async (ctx) => {
+  // web: true is a login from the website (the server's WEB_ORIGIN): it ends at login/finish, not in a terminal.
+  "login/start": async (ctx, _t, b) => {
+    const web = b.web === true;
+    if (web && !webOrigin()) throw new ConvexError({ code: "bad_request", message: "this server has no website to log in from" });
     const state = newToken("state_");
     const secret = newToken("poll_");
     const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -137,6 +142,7 @@ const ops: Record<string, Op> = {
       pollHash: await sha256(secret),
       code,
       expiresAt: Date.now() + LOGIN_MINUTES * 60_000,
+      ...(web ? { web } : {}),
     });
     const q = new URLSearchParams({
       client_id: process.env.GOOGLE_CLIENT_ID!,
@@ -147,6 +153,19 @@ const ops: Record<string, Op> = {
       prompt: "select_account",
     });
     return { url: `https://accounts.google.com/o/oauth2/v2/auth?${q}`, secret, code };
+  },
+
+  // The website finishes a login: secret (kept by the browser that started it) + state and confirm (sent to the browser
+  // that signed in). Returns the login token.
+  "login/finish": async (ctx, _t, b) => {
+    const token = newToken("st_");
+    const r = await ctx.runMutation(internal.core.loginFinish, {
+      stateHash: await sha256(String(b.state ?? "")),
+      pollHash: await sha256(String(b.secret ?? "")),
+      confirmHash: await sha256(String(b.confirm ?? "")),
+      newTokenHash: await sha256(token),
+    });
+    return { ...r, token };
   },
 
   "login/poll": async (ctx, _t, b) => {
@@ -369,6 +388,74 @@ const ops: Record<string, Op> = {
 
   "drop/poll": (ctx, t, b) => ctx.runMutation(internal.core.dropPoll, { tokenHash: need(t), dropId: String(b.id ?? "") }),
 };
+
+// GET /api: what the API offers, as plain text. Kept next to the operations so it is never out of date with them.
+// Each line: operation, its JSON fields (? = optional), what it does. `project` is always <owner>/<name>.
+const API_DOCS: [string, string, string][] = [
+  ["whoami", "", "your account: email, handle, orgs, projects and your role in each"],
+  ["handle/set", "handle", "claim or change your handle (your projects are <handle>/<name>)"],
+  ["create", "project", "create a project; you own it"],
+  ["rules", "project, set?", "the project's rules and your role; set: replace the rules (owner). Reading them accepts an invite waiting for you"],
+  ["members", "project", "who is in the project, and their roles"],
+  ["invite", "project, email, role?", "invite someone as member (default) or maintainer; they join by running init (owner)"],
+  ["role/set", "project, name, role", "make a member a maintainer, or back (owner). name: their email"],
+  ["remove", "project, name", "remove someone, or cancel their invite (owner)"],
+  ["machines", "project", "every machine of every member: last seen, last sync, versions, who did the open update"],
+  ["update/set", "project, text", "something every machine must do once (owner)"],
+  ["update/done", "project, name?", "this machine did the update"],
+  ["update/close", "project", "stop asking machines for the open update (owner)"],
+  ["boards", "project", "the boards, their columns and how many cards sit in each"],
+  ["board/set", "project, name, about?, columns?, done?", "add or change a board (owner)"],
+  ["board/rm", "project, name", "remove a board and its cards (owner)"],
+  ["read", "project, board?, type?, query?, column?, mine?, since?, id?", "cards. No filter: the open ones. id: one card with its comments. since: like 2h or 3d"],
+  ["post", "project, type, title, body?, source?, board?, about?, plusOne?, isNew?", "post a card. Similar cards come back first: send again with isNew: true, or plusOne: <id>"],
+  ["card", "project, id, action, text?, column?", "action: comment | move | plus_one"],
+  ["skills", "project", "every shared doc and skill: collection, name, what it is, who updated it"],
+  ["skill/get", "project, name, collection?", "one doc: its files, each { path, data (base64) }"],
+  ["skill/put", "project, name, collection?, files", "share or update a doc or skill (owner or maintainer)"],
+  ["skill/rm", "project, name, collection?", "remove one (owner or maintainer)"],
+  ["sync", "project", "what a machine should have on disk: the skills and docs with their hashes"],
+  ["links", "project", "the sources (repos and folders only some people can open) and who has each"],
+  ["link", "project, name, kind, location?, about?, auto?", "add or change a source (owner or maintainer). kind: repo | folder"],
+  ["unlink", "project, name", "remove a source and the questions about it (owner or maintainer)"],
+  ["link/hide", "project, name, email, hide?", "hide a source from a person, or show it again with hide: false (owner or maintainer)"],
+  ["have", "project, name, have?", "you have this source on a machine (have: false: no longer)"],
+  ["guest/create", "project, name, docs, hours?", "a guest pass: a code that lets an outsider read those docs and ask questions (owner or maintainer)"],
+  ["guest/list", "project", "the guest passes"],
+  ["guest/rm", "project, name", "end a guest pass now"],
+  ["org/create", "org", "create an organization; its projects are <org>/<name>"],
+  ["org/info", "org", "an organization's members and projects"],
+  ["org/add", "org, email, role?", "add someone who shares a project with you (org owner)"],
+  ["org/rm", "org, email", "remove someone from the organization (org owner)"],
+  ["rotate", "", "replace this login's token; the reply has the new one"],
+  ["logout", "", "end this login"],
+];
+function apiDocs() {
+  const base = process.env.CONVEX_SITE_URL;
+  const w = Math.max(...API_DOCS.map(([op]) => op.length));
+  return [
+    "sharedthink API",
+    "",
+    "Everything the dashboard, the CLI and the agent tools do goes through these operations.",
+    `Call one: POST ${base}/api/<operation> with a JSON body.`,
+    "Log in: the header 'Authorization: Bearer <token>'. The token is the one 'sharedthink login' saved on your machine.",
+    "The easy way, with that login already applied:",
+    "  npx -y sharedthink@latest api <operation> '<json>'      e.g. sharedthink api members '{\"project\":\"ana/shop\"}'",
+    "A failed call answers { \"error\": { \"code\", \"message\" } } with a 4xx or 5xx status.",
+    ...(webOrigin() ? ["", `Dashboard (the same things, to look at): ${webOrigin()}/dashboard`] : []),
+    `Agents use the MCP server at ${base}/mcp?project=<project> instead (set up by 'sharedthink init').`,
+    "",
+    "Operations (fields with ? are optional; project is always <owner>/<name>):",
+    "",
+    ...API_DOCS.map(([op, fields, what]) => `${op.padEnd(w)}  { ${fields} }\n${" ".repeat(w)}  ${what}`),
+    "",
+  ].join("\n");
+}
+http.route({
+  path: "/api",
+  method: "GET",
+  handler: httpAction(async () => new Response(apiDocs(), { headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" } })),
+});
 
 for (const [name, op] of Object.entries(ops)) {
   http.route({
@@ -1135,16 +1222,20 @@ http.route({
     const u = new URL(req.url);
     const state = u.searchParams.get("state") ?? "";
     const code = u.searchParams.get("code");
-    if (!code) return page("sharedthink", "<h2>Sign-in cancelled</h2><p>Run <code>sharedthink login</code> again.</p>", 400);
+    let web = false;
+    const toSite = (q: Record<string, string>) =>
+      new Response(null, { status: 303, headers: { Location: `${webOrigin()}/auth/done?${new URLSearchParams(q)}`, "Referrer-Policy": "no-referrer", "Cache-Control": "no-store" } });
     try {
       // Check the login is real and still waiting before asking Google anything.
-      await ctx.runQuery(internal.core.loginPending, { stateHash: await sha256(state) });
+      web = (await ctx.runQuery(internal.core.loginPending, { stateHash: await sha256(state) })).web && !!webOrigin();
+      if (!code) return web ? toSite({ error: "Sign-in cancelled." }) : page("sharedthink", "<h2>Sign-in cancelled</h2><p>Run <code>sharedthink login</code> again.</p>", 400);
       const g = await googleEmail(code).catch(async (e) => {
         await ctx.runMutation(internal.core.loginFailed, { stateHash: await sha256(state) });
         throw e;
       });
       const confirm = newToken("confirm_");
       const r = await ctx.runMutation(internal.core.loginVerified, { stateHash: await sha256(state), email: g.email, sub: g.sub, confirmHash: await sha256(confirm) });
+      if (web) return toSite({ state, confirm });
       return page(
         "sharedthink login",
         `<h2>Log in to sharedthink</h2><p>As <b>${esc(r.email)}</b>. Your terminal shows:</p><div class="code">${esc(r.code)}</div>
@@ -1152,6 +1243,7 @@ http.route({
 <form method="post" action="/auth/confirm"><input type="hidden" name="state" value="${esc(state)}"><input type="hidden" name="confirm" value="${esc(confirm)}"><button>Confirm</button></form>`,
       );
     } catch (e) {
+      if (web) return toSite({ error: errorInfo(e).message });
       return page("sharedthink", `<h2>Couldn't log in</h2><p>${esc(errorInfo(e).message)}</p>`, 400);
     }
   }),

@@ -83,6 +83,7 @@ export default defineSchema({
     stateHash: v.string(),
     pollHash: v.string(),
     code: v.string(), // shown in the terminal and the browser, so you know they match
+    web: v.optional(v.boolean()), // started by the website: finished there by the same browser, not in a terminal
     email: v.optional(v.string()),
     sub: v.optional(v.string()), // the Google account id that signed in
     confirmHash: v.optional(v.string()), // the secret only the signed-in browser got: confirming needs it

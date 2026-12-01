@@ -559,6 +559,26 @@ const commands = {
     }
   },
 
+  // Any operation of the server's API, with this machine's login. No arguments: what the API offers.
+  // New server features work here without a new CLI.
+  async api({ pos }) {
+    if (!pos[0]) {
+      const res = await fetch(`${serverUrl()}/api`, { signal: AbortSignal.timeout(30_000) }).catch(() => null);
+      if (!res?.ok) die(`this server doesn't describe its API (${serverUrl()}/api)`);
+      return console.log(await res.text());
+    }
+    let body = {};
+    if (pos[1]) {
+      try {
+        body = JSON.parse(pos[1]);
+      } catch {
+        die(`the second argument is the JSON body, e.g. sharedthink api members '{"project":"ana/shop"}'`);
+      }
+    }
+    if (body && typeof body === "object" && !body.project && linkedProject()) body.project = linkedProject();
+    console.log(JSON.stringify(await api(pos[0].replace(/^\/+/, ""), body), null, 2));
+  },
+
   // Say this machine has one of the project's sources, and where. A person runs it: it asks you to type yes.
   async link({ pos, flags }) {
     const slug = project(flags.project);
@@ -830,6 +850,11 @@ Your account:
   projects                              the projects you belong to
   handle <name>                         claim or change your handle (your projects are <handle>/<project>)
   org <list|create|info|add|rm>         organizations (their projects are <org>/<project>)
+
+Everything else, without waiting for a new CLI:
+  api                                   what the server's API offers (the dashboard and the agent tools use the same one)
+  api <operation> ['<json>']            call it with this machine's login, e.g. sharedthink api members
+                                        (inside a linked repo the project is filled in for you)
 
 This machine:
   logout [--url <server>]               revoke this machine's login and remove it here

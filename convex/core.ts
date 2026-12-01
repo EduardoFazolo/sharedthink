@@ -310,7 +310,7 @@ export const createInvite = internalMutation({
 // Anyone can start a login, so starts are capped per minute across the server, and old ones are deleted (cleanLogins).
 const LOGINS_PER_MINUTE = 30;
 export const loginStart = internalMutation({
-  args: { stateHash: v.string(), pollHash: v.string(), code: v.string(), expiresAt: v.number() },
+  args: { stateHash: v.string(), pollHash: v.string(), code: v.string(), expiresAt: v.number(), web: v.optional(v.boolean()) },
   handler: async (ctx, a) => {
     const recent = await ctx.db.query("logins").withIndex("by_expires", (q) => q.gt("expiresAt", a.expiresAt - 60_000)).take(LOGINS_PER_MINUTE);
     if (recent.length >= LOGINS_PER_MINUTE) fail("rate_limited", "too many logins right now: try again in a minute");
@@ -320,9 +320,8 @@ export const loginStart = internalMutation({
 
 export const loginPending = internalQuery({
   args: { stateHash: v.string() },
-  handler: async (ctx, a): Promise<null> => {
-    await loginByState(ctx, a.stateHash, "pending");
-    return null;
+  handler: async (ctx, a) => {
+    return { web: !!(await loginByState(ctx, a.stateHash, "pending")).web };
   },
 });
 
@@ -379,7 +378,7 @@ export const loginVerified = internalMutation({
     await mayLogIn(ctx, email);
     await sameGoogleAccount(ctx, email, a.sub);
     await ctx.db.patch(l._id, { email, sub: a.sub, confirmHash: a.confirmHash, status: "verified" });
-    return { code: l.code, email };
+    return { code: l.code, email, web: !!l.web };
   },
 });
 
@@ -393,20 +392,41 @@ export const loginFailed = internalMutation({
   },
 });
 
+// The signed-in person is let in: their account is made if this is their first time.
+async function approveLogin(ctx: MutationCtx, l: Doc<"logins">, confirmHash: string) {
+  if (!l.confirmHash || l.confirmHash !== confirmHash) fail("forbidden", "this login link expired. Log in again.");
+  const email = l.email!;
+  await mayLogIn(ctx, email);
+  let user = await sameGoogleAccount(ctx, email, l.sub!);
+  if (!user) {
+    const id = await ctx.db.insert("users", { name: email, email, googleSub: l.sub, createdAt: Date.now() });
+    user = (await ctx.db.get(id))!;
+  } else if (!user.googleSub) await ctx.db.patch(user._id, { googleSub: l.sub });
+  if (!user.handle) await ensureHandle(ctx, user);
+  return { user, email };
+}
+
 export const loginConfirm = internalMutation({
   args: { stateHash: v.string(), confirmHash: v.string() },
   handler: async (ctx, a) => {
     const l = await loginByState(ctx, a.stateHash, "verified");
-    if (!l.confirmHash || l.confirmHash !== a.confirmHash) fail("forbidden", "this login link expired. Run 'sharedthink login' again.");
-    const email = l.email!;
-    await mayLogIn(ctx, email);
-    let user = await sameGoogleAccount(ctx, email, l.sub!);
-    if (!user) {
-      const id = await ctx.db.insert("users", { name: email, email, googleSub: l.sub, createdAt: Date.now() });
-      user = (await ctx.db.get(id))!;
-    } else if (!user.googleSub) await ctx.db.patch(user._id, { googleSub: l.sub });
-    if (!user.handle) await ensureHandle(ctx, user);
+    if (l.web) fail("forbidden", "this login was started on the website: finish it there");
+    const { user, email } = await approveLogin(ctx, l, a.confirmHash);
     await ctx.db.patch(l._id, { status: "approved", userId: user._id });
+    return { email };
+  },
+});
+
+// A website login ends here. It takes both secrets: the one the browser that started the login kept (poll) and the one
+// the browser that signed in with Google was sent (confirm). So a login someone else started can't be finished for them.
+export const loginFinish = internalMutation({
+  args: { stateHash: v.string(), pollHash: v.string(), confirmHash: v.string(), newTokenHash: v.string() },
+  handler: async (ctx, a) => {
+    const l = await loginByState(ctx, a.stateHash, "verified");
+    if (!l.web || l.pollHash !== a.pollHash) fail("forbidden", "this login link expired. Log in again.");
+    const { user, email } = await approveLogin(ctx, l, a.confirmHash);
+    await ctx.db.insert("tokens", { userId: user._id, tokenHash: a.newTokenHash, createdAt: Date.now() });
+    await ctx.db.patch(l._id, { status: "done", userId: user._id });
     return { email };
   },
 });
