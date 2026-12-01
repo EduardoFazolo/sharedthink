@@ -915,7 +915,10 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
         (r.kind === "repo"
           ? "Every member who has it (a clone, or GitHub access) is linked at their machine's next sync: nobody needs to run anything. "
           : `Whoever has it runs this on their machine, in a terminal: npx -y sharedthink@latest link ${r.name} <the folder>. `) +
-        `Then the others can ask about it (sharedthink_post type=question about=${r.name}).`
+        `Then the others can ask about it (sharedthink_post type=question about=${r.name}).` +
+        (a.auto === true
+          ? " Its answers now go out with no person reading them first: keep that only where the answering agents run on an API key or a team plan, since personal AI subscriptions are for one person's own use."
+          : "")
       );
     }
     case "unlink":
