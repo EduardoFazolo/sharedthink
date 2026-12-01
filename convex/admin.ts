@@ -94,7 +94,8 @@ export const revokeUser = internalMutation({
           transferred++;
         }
         for (const s of await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", m.projectId)).collect())
-          if (s.readers.includes(u._id)) await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== u._id) });
+          if (s.readers.includes(u._id) || s.hidden?.includes(u._id))
+            await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== u._id), hidden: (s.hidden ?? []).filter((r) => r !== u._id) });
         for (const mc of await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", m.projectId)).collect())
           if (mc.userId === u._id) await ctx.db.delete(mc._id);
         await ctx.db.delete(m._id);

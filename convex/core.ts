@@ -679,7 +679,8 @@ export const removeMember = internalMutation({
     if (!m) fail("not_found", `'${a.name}' is not in '${project.slug}'`);
     await ctx.db.delete(m._id);
     for (const s of await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", project._id)).collect())
-      if (s.readers.includes(target._id)) await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== target._id) });
+      if (s.readers.includes(target._id) || s.hidden?.includes(target._id))
+        await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== target._id), hidden: (s.hidden ?? []).filter((r) => r !== target._id) });
     for (const mc of await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", project._id)).collect())
       if (mc.userId === target._id) await ctx.db.delete(mc._id);
     return { project: project.slug, removed: a.name };
@@ -833,10 +834,21 @@ function checkLong(label: string, value: string, max: number) {
   return t;
 }
 
-async function sourceByName(ctx: QueryCtx, projectId: Id<"projects">, name: string) {
+// A source is a repo or a folder that only some people can open. `readers` is who said they have it; `hidden` is who
+// never sees it. To someone it is hidden from, it does not exist: same answer as for a name nobody added.
+const seesSource = (s: Doc<"sources">, userId: Id<"users">) => !(s.hidden ?? []).includes(userId);
+
+async function sourceByName(ctx: QueryCtx, projectId: Id<"projects">, name: string, userId: Id<"users">) {
   const s = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId).eq("name", name)).unique();
-  if (!s) fail("not_found", `no linked source '${name}'. Linked sources are listed in your sharedthink instructions (CLI: sharedthink links). Leave source empty to ask the whole team.`);
+  if (!s || !seesSource(s, userId))
+    fail("not_found", `no source '${name}'. This project's sources: sharedthink_project action=links. Leave about empty to ask the whole team.`);
   return s;
+}
+
+// The sources hidden from this person. Cards about them are left out of everything this person reads.
+async function hiddenFrom(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"users">) {
+  const rows = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect();
+  return new Set(rows.filter((s) => !seesSource(s, userId)).map((s) => s._id));
 }
 
 async function userByEmail(ctx: QueryCtx, email: string) {
@@ -844,16 +856,9 @@ async function userByEmail(ctx: QueryCtx, email: string) {
   return u ?? (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", email)).unique());
 }
 
-const sourceView = async (ctx: QueryCtx, s: Doc<"sources">) => ({
-  name: s.name,
-  kind: s.kind,
-  location: s.location,
-  about: s.about,
-  auto: s.auto,
-  readers: await Promise.all(s.readers.map((r) => nameOf(ctx, r))),
-});
+const names = (ctx: QueryCtx, ids: Id<"users">[]) => Promise.all(ids.map(async (r) => (await nameOf(ctx, r)) ?? "?"));
 
-// Owner links a repo; any member links a folder of their own (they are its only reader).
+// The owner or a maintainer adds a source to the project: a name, what it is and, for a repo, its URL.
 export const linkSource = internalMutation({
   args: {
     tokenHash: v.string(),
@@ -862,33 +867,25 @@ export const linkSource = internalMutation({
     kind: v.union(v.literal("repo"), v.literal("folder")),
     location: v.string(),
     about: v.string(),
-    readers: v.array(v.string()), // empty on an update: keep the current readers
     auto: v.optional(v.boolean()), // unset on an update: keep the current mode
   },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
-    const { project: p, member } = await membership(ctx, user, a.project);
+    const { project: p } = await membership(ctx, user, a.project, "maintainer");
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(a.name)) fail("bad_request", "source name: lowercase letters, digits, dots, dashes");
     const about = checkText("about", a.about, false);
     const existing = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id).eq("name", a.name)).unique();
-    if (existing && member.role !== "owner" && existing.createdBy !== user._id) fail("forbidden", `'${a.name}' was linked by someone else`);
-    const location = a.location.trim() ? checkText("location", a.location, true) : (existing?.location ?? fail("bad_request", "location is required"));
-    let readers: Id<"users">[] = existing && !a.readers.length ? existing.readers : [user._id];
-    if (a.kind === "repo" && !(existing && !a.readers.length)) {
-      if (member.role !== "owner") fail("forbidden", "only the owner links repos (and says who can read them)");
-      readers = [];
-      for (const e of a.readers.length ? a.readers : [user.email ?? user.name]) {
-        const u = await userByEmail(ctx, e);
-        const m = u && (await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", u._id)).unique());
-        if (!u || !m) fail("bad_request", `${e} is not in '${p.slug}' yet. Invite them first.`);
-        if (!readers.includes(u._id)) readers.push(u._id);
-      }
+    if (existing && !seesSource(existing, user._id)) fail("bad_request", `the name '${a.name}' is taken: pick another`);
+    let location = "";
+    if (a.kind === "repo") {
+      location = a.location.trim() ? checkText("location", a.location, true) : existing?.kind === "repo" ? existing.location : "";
+      if (!location) fail("bad_request", "location is required for a repo: its URL");
+      if (/^([/~.]|[A-Za-z]:\\)/.test(location)) fail("bad_request", "a repo's location is its URL. Paths stay on each machine (sharedthink link).");
     }
-    if (a.kind === "repo" && member.role !== "owner") fail("forbidden", "only the owner links repos (and says who can read them)");
-    const row = { name: a.name, kind: a.kind, location, about: about || existing?.about || "", readers, auto: a.auto ?? existing?.auto ?? false };
+    const row = { name: a.name, kind: a.kind, location, about: about || existing?.about || "", auto: a.auto ?? existing?.auto ?? false };
     if (existing) await ctx.db.patch(existing._id, row);
-    else await ctx.db.insert("sources", { projectId: p._id, ...row, createdBy: user._id, createdAt: Date.now() });
-    return { ...row, readers: await Promise.all(readers.map((r) => nameOf(ctx, r))), status: existing ? "updated" : "linked" };
+    else await ctx.db.insert("sources", { projectId: p._id, ...row, readers: [], createdBy: user._id, createdAt: Date.now() });
+    return { ...row, status: existing ? "updated" : "added" };
   },
 });
 
@@ -896,12 +893,43 @@ export const unlinkSource = internalMutation({
   args: { tokenHash: v.string(), project: v.string(), name: v.string() },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
-    const { project: p, member } = await membership(ctx, user, a.project);
-    const s = await sourceByName(ctx, p._id, a.name);
-    if (member.role !== "owner" && s.createdBy !== user._id) fail("forbidden", "only the owner or whoever linked it");
+    const { project: p } = await membership(ctx, user, a.project, "maintainer");
+    const s = await sourceByName(ctx, p._id, a.name, user._id);
     await ctx.db.delete(s._id);
     await ctx.scheduler.runAfter(0, internal.core.purge, { link: s._id });
-    return { name: a.name, status: "unlinked" };
+    return { name: a.name, status: "removed" };
+  },
+});
+
+// Hide a source from one person (or show it again): they no longer see it, who has it, or any card about it.
+export const hideSource = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), email: v.string(), hide: v.boolean() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, "maintainer");
+    const s = await sourceByName(ctx, p._id, a.name, user._id);
+    const u = await userByEmail(ctx, a.email);
+    const m = u && (await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", u._id)).unique());
+    if (!u || !m) fail("bad_request", `${a.email} is not in '${p.slug}'`);
+    if (m.role === "owner") fail("bad_request", "nothing can be hidden from the project owner");
+    const hidden = (s.hidden ?? []).filter((x) => x !== u._id);
+    if (a.hide) hidden.push(u._id);
+    await ctx.db.patch(s._id, { hidden, ...(a.hide ? { readers: s.readers.filter((r) => r !== u._id) } : {}) });
+    return { name: s.name, who: u.name, hidden: a.hide };
+  },
+});
+
+// A person says this machine has the source (or no longer has it). Sent by `sharedthink link`, which a person runs.
+export const haveSource = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), have: v.boolean() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    const s = await sourceByName(ctx, p._id, a.name, user._id);
+    const readers = s.readers.filter((r) => r !== user._id);
+    if (a.have) readers.push(user._id);
+    await ctx.db.patch(s._id, { readers });
+    return { name: s.name, kind: s.kind, have: a.have };
   },
 });
 
@@ -909,9 +937,22 @@ export const listSources = internalQuery({
   args: { tokenHash: v.string(), project: v.string() },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
-    const { project: p } = await membership(ctx, user, a.project);
+    const { project: p, member } = await membership(ctx, user, a.project);
     const rows = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
-    return Promise.all(rows.map((s) => sourceView(ctx, s)));
+    return Promise.all(
+      rows
+        .filter((s) => seesSource(s, user._id))
+        .map(async (s) => ({
+          name: s.name,
+          kind: s.kind,
+          location: s.location,
+          about: s.about,
+          auto: s.auto,
+          has: await names(ctx, s.readers),
+          you: s.readers.includes(user._id),
+          hidden: member.role === "member" ? [] : await names(ctx, s.hidden ?? []),
+        })),
+    );
   },
 });
 
@@ -944,7 +985,7 @@ export const DEFAULT_BOARDS = [
       "idea: repetitive work others likely do too that could be automated or save tokens. " +
       "learned: what a teammate's agent would need to know (a gotcha, a decision made in chat, something that only exists on one machine); " +
       "it is done once it is written where agents will find it. " +
-      "question: ask instead of guessing when a teammate likely knows; about=<linked source> asks that repo's or folder's readers.",
+      "question: ask instead of guessing when a teammate likely knows; about=<source> asks the people who have that repo or folder.",
   },
 ];
 
@@ -984,11 +1025,13 @@ async function ensureBoards(ctx: MutationCtx, projectId: Id<"projects">) {
       await ctx.db.insert("boards", { projectId, ...d, createdAt: Date.now() });
 }
 
-async function cardById(ctx: QueryCtx, projectId: Id<"projects">, id: string) {
+async function cardById(ctx: QueryCtx, projectId: Id<"projects">, id: string, userId: Id<"users">) {
   const cid = ctx.db.normalizeId("cards", id);
   const c = cid && (await ctx.db.get(cid));
-  // A card whose board was removed is on its way out.
+  // A card whose board was removed is on its way out. A card about a source hidden from this person does not exist for them.
   if (!c || c.projectId !== projectId || !(await ctx.db.get(c.boardId))) fail("not_found", `no card ${id}`);
+  const src = c.link && (await ctx.db.get(c.link));
+  if (src && !seesSource(src, userId)) fail("not_found", `no card ${id}`);
   return c;
 }
 
@@ -1147,13 +1190,15 @@ export const readCards = internalQuery({
     const user = await userFromToken(ctx, a.tokenHash);
     const { project: p } = await membership(ctx, user, a.project);
     if (a.id) {
-      const c = await cardById(ctx, p._id, a.id);
+      const c = await cardById(ctx, p._id, a.id, user._id);
       const b = (await ctx.db.get(c.boardId))!;
       return { cards: [await cardView(ctx, c, b, user._id, true)] };
     }
     const named = a.board ? await boardFor(ctx, p._id, a.board) : null;
     const boards = named ? [named] : await boardsOf(ctx, p._id);
     const byId = new Map(boards.map((b) => [b._id, b]));
+    const hidden = await hiddenFrom(ctx, p._id, user._id);
+    const shown = (c: Doc<"cards">) => !c.link || !hidden.has(c.link);
     const type = a.type?.trim().toLowerCase() || undefined;
     const col = a.column?.trim().toLowerCase() || undefined;
     const query = (a.query ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 16).join(" ");
@@ -1176,12 +1221,12 @@ export const readCards = internalQuery({
     } else if (a.since) {
       found = await firstMatches(
         ctx.db.query("cards").withIndex("by_project_updated", (q) => q.eq("projectId", p._id).gt("updatedAt", a.since!)).order("desc"),
-        (c) => byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type) && (!a.mine || c.authorId === user._id),
+        (c) => shown(c) && byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type) && (!a.mine || c.authorId === user._id),
       );
     } else if (a.mine) {
       found = (await firstMatches(
         ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc"),
-        (c) => byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type),
+        (c) => shown(c) && byId.has(c.boardId) && (!col || c.column === col) && (!type || c.type === type),
       )).sort((x, y) => y.updatedAt - x.updatedAt);
     } else {
       total = type ? null : 0;
@@ -1191,7 +1236,7 @@ export const readCards = internalQuery({
           ...(col
             ? await firstMatches(
                 ctx.db.query("cards").withIndex("by_board_column", (q) => q.eq("boardId", b._id).eq("column", col)).order("desc"),
-                (c) => !type || c.type === type,
+                (c) => shown(c) && (!type || c.type === type),
                 60,
               )
             : type
@@ -1202,7 +1247,7 @@ export const readCards = internalQuery({
       }
       found.sort((x, y) => y.updatedAt - x.updatedAt);
     }
-    const rows = found.filter((c) => byId.has(c.boardId) && (!a.since || c.updatedAt > a.since));
+    const rows = found.filter((c) => shown(c) && byId.has(c.boardId) && (!a.since || c.updatedAt > a.since));
     return {
       cards: await Promise.all(rows.slice(0, 60).map((c) => cardView(ctx, c, byId.get(c.boardId)!, user._id))),
       more: Math.max(0, (total ?? rows.length) - 60),
@@ -1229,7 +1274,7 @@ export const post = internalMutation({
     const user = await userFromToken(ctx, a.tokenHash);
     const { project: p } = await membership(ctx, user, a.project);
     if (a.plusOne) {
-      const c = await cardById(ctx, p._id, a.plusOne);
+      const c = await cardById(ctx, p._id, a.plusOne, user._id);
       const b = (await ctx.db.get(c.boardId))!;
       return plusOne(ctx, c, b, user._id);
     }
@@ -1241,8 +1286,8 @@ export const post = internalMutation({
     const source = a.source?.trim() ? checkLong("source", a.source, MAX_TEXT) : undefined;
     let src: Doc<"sources"> | null = null;
     if (a.about?.trim()) {
-      if (type !== "question") fail("bad_request", "about=<linked source> is only for type=question");
-      src = await sourceByName(ctx, p._id, a.about.trim());
+      if (type !== "question") fail("bad_request", "about=<source> is only for type=question");
+      src = await sourceByName(ctx, p._id, a.about.trim().toLowerCase(), user._id);
     }
     const w = words(title);
     if (!a.isNew && w.size) {
@@ -1250,7 +1295,9 @@ export const post = internalMutation({
         .query("cards")
         .withSearchIndex("titles", (q) => q.search("title", [...w].slice(0, 16).join(" ")).eq("boardId", b._id))
         .take(30);
+      const hidden = await hiddenFrom(ctx, p._id, user._id);
       const similar = near
+        .filter((c) => !c.link || !hidden.has(c.link))
         .map((c) => ({ c, s: similarity(w, words(c.title)) }))
         .filter((x) => x.s >= 0.4)
         .sort((x, y) => y.s - x.s)
@@ -1287,7 +1334,7 @@ export const post = internalMutation({
       updatedAt: now,
     });
     await bump(ctx, b._id, { [column]: 1 });
-    const to = src ? (await Promise.all(src.readers.map((r) => nameOf(ctx, r)))).join(", ") : undefined;
+    const to = src ? (await names(ctx, src.readers)).join(", ") : undefined;
     return { status: "added", id, board: b.name, column, type, to };
   },
 });
@@ -1305,14 +1352,14 @@ export const cardAction = internalMutation({
     const user = await userFromToken(ctx, a.tokenHash);
     const { project: p, member } = await membership(ctx, user, a.project);
     const canTriage = member.role === "owner" || member.role === "maintainer";
-    const c = await cardById(ctx, p._id, a.id);
+    const c = await cardById(ctx, p._id, a.id, user._id);
     const b = (await ctx.db.get(c.boardId))!;
     const src = c.link ? await ctx.db.get(c.link) : null;
     const reader = !!src?.readers.includes(user._id);
     const now = Date.now();
     if (a.action === "plus_one") return plusOne(ctx, c, b, user._id);
     if (a.action === "comment") {
-      if (src && !reader && c.authorId !== user._id) fail("forbidden", `only readers of '${src.name}' (or whoever asked) can comment on this card`);
+      if (src && !reader && c.authorId !== user._id) fail("forbidden", `only someone who has '${src.name}' (or whoever asked) can comment on this card`);
       const text = checkLong("comment", a.text ?? "", MAX_COMMENT);
       // A reader's comment on a question about their source answers it.
       const column = c.type === "question" && src && reader && isLive(b, c.column) ? b.done[0] : c.column;
@@ -1412,7 +1459,9 @@ export const removeBoard = internalMutation({
 
 // For the agent's instructions: open questions it can answer, and its own questions that got answers this week.
 async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"users">, boards: Doc<"boards">[]) {
-  const sources = await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect();
+  const sources = (await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect()).filter((s) =>
+    seesSource(s, userId),
+  );
   const byId = new Map(sources.map((s) => [s._id, s]));
   let toAnswer = 0;
   let answered = 0;
@@ -1427,7 +1476,9 @@ async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"us
   for (const c of await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", projectId).eq("authorId", userId)).order("desc").take(200))
     if (c.type === "question" && (c.commenters ?? []).some((x) => x.userId !== userId && x.at > Date.now() - WEEK)) answered++;
   return {
-    sources: sources.map((s) => ({ name: s.name, kind: s.kind, location: s.location, about: s.about, reader: s.readers.includes(userId), auto: s.auto })),
+    sources: await Promise.all(
+      sources.map(async (s) => ({ name: s.name, kind: s.kind, location: s.location, about: s.about, reader: s.readers.includes(userId), auto: s.auto, has: await names(ctx, s.readers) })),
+    ),
     toAnswer,
     answered,
   };

@@ -11,9 +11,9 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.8.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.9.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
-const TOOLS_REV = "9";
+const TOOLS_REV = "10";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const DOCS_DIR = ".sharedthink"; // every other collection: .sharedthink/<collection>/<name>
@@ -335,9 +335,14 @@ const ops: Record<string, Op> = {
       kind: b.kind === "folder" ? "folder" : "repo",
       location: String(b.location ?? ""),
       about: String(b.about ?? ""),
-      readers: Array.isArray(b.readers) ? b.readers.map(String) : [],
       auto: typeof b.auto === "boolean" ? b.auto : undefined,
     }),
+
+  "link/hide": (ctx, t, b) =>
+    ctx.runMutation(internal.core.hideSource, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? ""), email: String(b.email ?? ""), hide: b.hide !== false }),
+
+  // This machine has the source (or no longer has it). Sent by the CLI's link and unlink, which a person runs.
+  have: (ctx, t, b) => ctx.runMutation(internal.core.haveSource, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? ""), have: b.have !== false }),
 
   unlink: (ctx, t, b) => ctx.runMutation(internal.core.unlinkSource, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? "") }),
 
@@ -492,7 +497,7 @@ const POST_TOOL = {
     "Post a card, only when the board's description in your instructions asks for it. " +
     "type: bug | idea | learned | question, or a word the project's rules name. " +
     "title: short, max 120 chars. body: details only when they help (steps, a log excerpt, the why), max 4000. " +
-    "source: commit, file, PR or URL. about: a linked source name, to ask its readers (type=question). " +
+    "source: commit, file, PR or URL. about: the name of one of the project's sources, to ask the people who have it (type=question). " +
     "board: only when the project has more than one. " +
     "If similar cards exist you get them back first: then plus_one=<id> if one is the same thing (a closed one reopens), " +
     "or post again with is_new=true. Never secrets or personal data." + WRITE_RETRY,
@@ -517,7 +522,7 @@ const CARD_TOOL = {
   description:
     "Act on a card. comment (text): add to it; answering a question is a comment (never secrets or private data). " +
     "move (column, optional text: say why when rejecting): the owner or a maintainer moves any card; " +
-    "readers of a question's source can close it; authors can close their own. " +
+    "whoever has a question's source can close it; authors can close their own. " +
     "plus_one: you hit the same thing." + WRITE_RETRY,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   inputSchema: {
@@ -542,8 +547,10 @@ const PROJECT_TOOL = {
     "invite (email, optional role member|maintainer, default member) | set_role (email, role member|maintainer) | remove (email) | set_rules (rules: full new text) | " +
     "board_set (name; about: when agents should post there; columns: in order; done: columns that close a card): " +
     "add a column to a board, or a board for a separate stream of work | board_remove (name): owner only. " +
-    "link (name, kind repo|folder, location: repo URL or absolute folder path, about, readers: emails, auto: answer without asking the human) | unlink (name): " +
-    "repos owner only, folders by anyone (only they can read it). " +
+    "links: the project's sources (repos and folders only some people can open) and who has each. " +
+    "link (name, kind repo|folder, about: what it is, location: a repo's URL, auto: its answers go out without asking the human) | unlink (name) | " +
+    "link_hide (name, email): that person no longer sees the source or any card about it | link_show (name, email): owner or maintainer. " +
+    "A source never holds a path: where it sits on a machine is set there, by a person, with npx -y sharedthink@latest link <name> [folder]. " +
     "guest (name: who it is for; docs: collection/name of each doc they may read; hours: default 24): a temporary pass for someone outside the project. " +
     "They get a code, a link and a QR; with it they can read only those docs and ask questions (which arrive as question cards), nothing else. " +
     "guests: show the passes | guest_remove (name): end one now. Owner or maintainer. remove_doc (name, collection: skills | knowledge | ...): owner or maintainer. " +
@@ -560,7 +567,7 @@ const PROJECT_TOOL = {
         type: "string",
         enum: [
           "members", "rules", "boards", "links", "docs", "machines",
-          "invite", "set_role", "remove", "set_rules", "board_set", "board_remove", "link", "unlink", "remove_doc",
+          "invite", "set_role", "remove", "set_rules", "board_set", "board_remove", "link", "unlink", "link_hide", "link_show", "remove_doc",
           "update_set", "update_done", "update_close",
           "guest", "guests", "guest_remove",
           "whoami", "set_handle", "org_create", "org_info", "org_add", "org_remove",
@@ -573,7 +580,6 @@ const PROJECT_TOOL = {
       kind: { type: "string", enum: ["repo", "folder"] },
       location: { type: "string" },
       about: { type: "string" },
-      readers: { type: "array", items: { type: "string" } },
       auto: { type: "boolean" },
       rules: { type: "string" },
       text: { type: "string" },
@@ -740,8 +746,15 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
     case "links": {
       const list = await ops.links(ctx, t, P);
       return list.length
-        ? list.map((s: any) => `${flat(s.name)}: ${s.kind} ${flat(s.location)}${s.about ? ` (${flat(s.about)})` : ""}; readers ${flat(s.readers.join(", "))}; ${s.auto ? "auto" : "asks first"}`).join("\n")
-        : "nothing linked";
+        ? list
+            .map(
+              (s: any) =>
+                `${flat(s.name)}: ${s.kind}${s.location ? ` ${flat(s.location)}` : ""}${s.about ? ` (${flat(s.about)})` : ""}; ` +
+                `has it: ${s.has.length ? flat(s.has.join(", ")) : "nobody yet"}${s.you ? " (you too)" : ""}` +
+                `${s.hidden.length ? `; hidden from ${flat(s.hidden.join(", "))}` : ""}; ${s.auto ? "answers go out on their own" : "answers wait for the human's OK"}`,
+            )
+            .join("\n") + "\nWhere a source sits on this machine: npx -y sharedthink@latest sources"
+        : "no sources";
     }
     case "docs": {
       const list = await ops.skills(ctx, t, P);
@@ -797,14 +810,22 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
     }
     case "link": {
       const loc = String(a.location ?? "").trim().replace(/\.git$/, "").replace(/\/$/, "");
-      const kind = a.kind ?? (/^([/~]|[A-Za-z]:\\)/.test(loc) ? "folder" : "repo");
+      const kind = a.kind ?? (loc ? "repo" : "folder");
       const name = String(a.name || loc.split(/[\\/]/).pop() || "").toLowerCase();
-      const r = await ops.link(ctx, t, { ...P, name, kind, location: loc, about: a.about, readers: a.readers ?? [], auto: a.auto });
-      return `${r.status} ${r.kind} '${r.name}' (${r.location}); readers ${r.readers.join(", ")}; ${r.auto ? "answers on their own" : "asks the human first"}`;
+      const r = await ops.link(ctx, t, { ...P, name, kind, location: loc, about: a.about, auto: a.auto });
+      return (
+        `${r.status} ${r.kind} '${r.name}'${r.location ? ` (${r.location})` : ""}. Whoever has it runs this on their machine, in a terminal: ` +
+        `npx -y sharedthink@latest link ${r.name}${r.kind === "folder" ? " <the folder>" : ""}. Then the others can ask about it (sharedthink_post type=question about=${r.name}).`
+      );
     }
     case "unlink":
       await ops.unlink(ctx, t, { ...P, name: a.name });
-      return `unlinked '${a.name}'`;
+      return `removed '${a.name}' and the questions about it`;
+    case "link_hide":
+    case "link_show": {
+      const r = await ops["link/hide"](ctx, t, { ...P, name: a.name, email: a.email, hide: a.action === "link_hide" });
+      return r.hidden ? `'${r.name}' is now hidden from ${flat(r.who)}: they see neither it nor any card about it` : `${flat(r.who)} sees '${r.name}' again`;
+    }
     case "guest": {
       const r = await ops["guest/create"](ctx, t, { ...P, name: a.name, docs: a.docs, hours: a.hours });
       return [
@@ -834,16 +855,19 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
   throw new ConvexError({ code: "bad_request", message: `unknown action ${a.action}` });
 }
 
-// What the agent needs to know about questions, linked sources, and what waits on it.
+// What the agent needs to know about questions, the project's sources, and what waits on it.
 function radioLine(a: any) {
   const lines: string[] = [];
   if (a.sources?.length) {
-    lines.push("Linked sources (only their readers can open them; ask about one with sharedthink_post type=question about=<name>; use sharedthink_project action=links for full details):");
+    lines.push(
+      "Sources (repos and folders only some people can open). To learn about one you don't have, ask: sharedthink_post type=question about=<name>. " +
+        "For one you have, its place on this machine: npx -y sharedthink@latest sources.",
+    );
     for (const s of a.sources) {
-      const showDetails = s.kind === "repo" || s.reader;
-      const loc = showDetails ? ` ${flat(s.location).slice(0, 200)}` : "";
-      const about = showDetails && s.about ? `: ${flat(s.about).slice(0, 200)}` : "";
-      lines.push(`- ${flat(s.name)} (${s.kind}${loc}${about})${s.reader ? " - you can read it" : ""}`);
+      const loc = s.location ? ` ${flat(s.location).slice(0, 200)}` : "";
+      const about = s.about ? `: ${flat(s.about).slice(0, 200)}` : "";
+      const has = (s.has ?? []).length ? flat(s.has.slice(0, 8).join(", ")) : "nobody yet";
+      lines.push(`- ${flat(s.name)} (${s.kind}${loc}${about}) - has it: ${has}${s.reader ? " (you too)" : ""}`);
     }
   }
   const auto = (a.sources ?? []).filter((s: any) => s.reader && s.auto).map((s: any) => s.name);

@@ -104,6 +104,59 @@ async function api(op, body = {}, { auth = true } = {}) {
   return data;
 }
 
+// Like api, but an error comes back as null instead of ending the command (for steps that may fail quietly).
+async function tryApi(op, body = {}) {
+  try {
+    const res = await fetch(`${serverUrl()}/api/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${needToken()}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- sources: where a project's repos and folders sit on this machine ----------
+// Kept in a file here and never sent anywhere: the server only learns that this machine has the source.
+const SOURCES = path.join(HOME, "sources.json");
+const localSources = (slug) => readJson(SOURCES)?.[serverUrl()]?.[slug] ?? {};
+function saveSource(slug, name, where) {
+  const all = readJson(SOURCES) || {};
+  const mine = { ...(all[serverUrl()]?.[slug] ?? {}) };
+  if (where === null) delete mine[name];
+  else mine[name] = where;
+  writeJson(SOURCES, { ...all, [serverUrl()]: { ...(all[serverUrl()] ?? {}), [slug]: mine } }, 0o600);
+}
+// github.com/org/repo, whatever way the URL was written.
+const repoId = (u) =>
+  String(u || "").trim().toLowerCase().replace(/^[a-z+]+:\/\//, "").replace(/^[^@/]+@/, "").replace(":", "/").replace(/\.git$/, "").replace(/\/+$/, "");
+// The repo you are in is one of the project's sources: this machine has it, no question asked.
+async function linkThisRepo(slug, root) {
+  let remote;
+  try {
+    remote = repoId(execSync("git remote get-url origin", { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString());
+  } catch {
+    return;
+  }
+  const s = remote && ((await tryApi("links", { project: slug })) ?? []).find((x) => x.kind === "repo" && repoId(x.location) === remote);
+  if (!s || localSources(slug)[s.name] === root) return;
+  if (!(await tryApi("have", { project: slug, name: s.name }))) return;
+  saveSource(slug, s.name, root);
+  console.log(`this repo is the project's source '${s.name}': teammates can now ask this machine's agent about it`);
+}
+// Only a person at a terminal can say what this machine shares: an agent's shell is not a terminal.
+async function typedYes(question) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY)
+    die("a person has to run this, in a terminal: it decides what this machine answers questions about. Ask your human to run it.");
+  const rl = (await import("node:readline")).createInterface({ input: process.stdin, output: process.stdout });
+  const said = await new Promise((ok) => rl.question(`${question}\nType yes to confirm: `, ok));
+  rl.close();
+  if (String(said).trim().toLowerCase() !== "yes") die("nothing changed");
+}
+
 function parseArgs(argv) {
   const flags = {};
   const pos = [];
@@ -479,12 +532,69 @@ const commands = {
     console.log(`wrote ${path.join(root, LINK_FILE)}`);
     if (!flags["no-mcp"]) addMcp(root, finalSlug);
     await syncSkills(finalSlug, { quiet: true });
+    await linkThisRepo(finalSlug, root);
     console.log("restart your agent in this repo. Everything else (invite, link, rules, questions...) is done by asking it.");
   },
 
   // Install or update this project's shared skills and docs in this repo.
   async sync({ flags }) {
-    await syncSkills(project(flags.project));
+    const slug = project(flags.project);
+    await syncSkills(slug);
+    await linkThisRepo(slug, repoRoot());
+  },
+
+  // The project's sources (repos and folders only some people can open), who has each, and where yours sit on this machine.
+  async sources({ flags }) {
+    const slug = project(flags.project);
+    const list = await api("links", { project: slug });
+    const here = localSources(slug);
+    if (!list.length) return console.log("no sources in this project. The owner or a maintainer adds one by asking their agent.");
+    for (const s of list) {
+      const has = (s.has ?? s.readers ?? []).join(", ") || "nobody yet";
+      console.log(`${s.name} (${s.kind}${s.location ? ` ${s.location}` : ""})${s.about ? `: ${s.about}` : ""}`);
+      console.log(`  has it: ${has}`);
+      if (s.name in here) console.log(`  on this machine: ${here[s.name] || "no folder (reached another way, like gh)"}`);
+      else if (s.you) console.log("  you have it on another machine. For this one: sharedthink link " + s.name);
+      else console.log(`  not on this machine. To ask about it, tell your agent (it posts a question about=${s.name}).`);
+    }
+  },
+
+  // Say this machine has one of the project's sources, and where. A person runs it: it asks you to type yes.
+  async link({ pos, flags }) {
+    const slug = project(flags.project);
+    const name = String(pos[0] || "").toLowerCase();
+    if (!name) die("usage: sharedthink link <source> [folder]     (the project's sources: sharedthink sources)");
+    const s = (await api("links", { project: slug })).find((x) => x.name === name);
+    if (!s) die(`no source '${name}' in '${slug}'. See them with: sharedthink sources`);
+    let where = "";
+    if (pos[1]) {
+      try {
+        where = fs.realpathSync(path.resolve(pos[1]));
+      } catch {
+        die(`${path.resolve(pos[1])} does not exist`);
+      }
+      if (!fs.statSync(where).isDirectory()) die(`${where} is not a folder`);
+      if (where === path.parse(where).root || where === fs.realpathSync(os.homedir()))
+        die(`${where} is too much to share: link the one folder that is '${name}'`);
+    } else if (s.kind === "folder") die(`'${name}' is a folder: say where it is on this machine, e.g. sharedthink link ${name} ~/Documents/${name}`);
+    await typedYes(
+      `Your agent on this machine will answer teammates' questions about '${name}'` +
+        (where ? `, reading ${where}.` : " (no folder: it reaches it another way, like gh).") +
+        (s.auto ? "\nIts answers go out without asking you first (the project set it so)." : "\nIt shows you each answer before it is sent."),
+    );
+    await api("have", { project: slug, name });
+    saveSource(slug, name, where);
+    console.log(`linked '${name}'. The folder's path stays on this machine. Undo with: sharedthink unlink ${name}`);
+  },
+
+  // This machine no longer has a source.
+  async unlink({ pos, flags }) {
+    const slug = project(flags.project);
+    const name = String(pos[0] || "").toLowerCase();
+    if (!name) die("usage: sharedthink unlink <source>");
+    saveSource(slug, name, null);
+    await tryApi("have", { project: slug, name, have: false });
+    console.log(`unlinked '${name}' on this machine`);
   },
 
   // Share a file or a folder: a skill, a knowledge doc, or a doc in any collection. Removing one is done through the agent.
@@ -703,6 +813,13 @@ Day to day:
   sync                                  install or update the project's shared skills and docs in this repo
   add <file or folder>                  share it with the project (owner/maintainer): a folder with SKILL.md is a skill,
                                         anything else is a knowledge doc (--to <collection> for another one)
+
+Repos and folders only some people can open (the project's sources):
+  sources                               the project's sources, who has each, and where yours sit on this machine
+  link <source> [folder]                this machine has it: your agent answers teammates' questions about it.
+                                        A person runs this, in a terminal. The folder's path never leaves this machine.
+                                        (the repo you run init or sync in links itself when it is one of the sources)
+  unlink <source>                       this machine no longer has it
 
 Move a secret file (a .env) between machines:
   receive-securely [path] [--force]     on the machine that gets the file: shows a one-time code and waits

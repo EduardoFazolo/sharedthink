@@ -103,16 +103,17 @@ export default defineSchema({
     createdAt: v.number(),
   }).index("by_email", ["email"]),
 
-  // Something only some members can read: a repo (by URL) or a folder on one person's machine.
-  // Readers' agents answer questions about it; everyone else only sees the answers.
+  // A repo or a folder that only some people can open. Their agents answer questions about it; everyone else sees the answers.
+  // The server keeps what it is, never a path, a file or a token: where it sits on a machine stays on that machine.
   sources: defineTable({
     projectId: v.id("projects"),
     name: v.string(),
     kind: v.union(v.literal("repo"), v.literal("folder")),
-    location: v.string(), // repo URL, or the folder's path on the reader's machine
+    location: v.string(), // a repo's URL; empty for a folder
     about: v.string(),
-    readers: v.array(v.id("users")),
-    auto: v.boolean(), // false: the reader's agent asks its human before answering
+    readers: v.array(v.id("users")), // who said they have it (sharedthink link): a note of who can answer, not a permission
+    hidden: v.optional(v.array(v.id("users"))), // people who never see this source or any card about it
+    auto: v.boolean(), // false: the answering agent asks its human before answering
     createdBy: v.id("users"),
     createdAt: v.number(),
   }).index("by_project_name", ["projectId", "name"]),
