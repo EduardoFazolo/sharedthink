@@ -637,7 +637,8 @@ const PROJECT_TOOL = {
     "links: the project's sources (repos and folders only some people can open) and who has each. " +
     "link (name, kind repo|folder, about: what it is, location: a repo's URL, auto: its answers go out without asking the human) | unlink (name) | " +
     "link_hide (name, email): that person no longer sees the source or any card about it | link_show (name, email): owner or maintainer. " +
-    "A source never holds a path: where it sits on a machine is set there, by a person, with npx -y sharedthink@latest link <name> [folder]. " +
+    "A source never holds a path. A repo links itself on every member's machine at their next sync (a clone of it there, or GitHub access through their own gh): nobody runs anything. " +
+    "A folder is linked by its person on their machine: npx -y sharedthink@latest link <name> <folder>. " +
     "guest (name: who it is for; docs: collection/name of each doc they may read; hours: default 24): a temporary pass for someone outside the project. " +
     "They get a code, a link and a QR; with it they can read only those docs and ask questions (which arrive as question cards), nothing else. " +
     "guests: show the passes | guest_remove (name): end one now. Owner or maintainer. remove_doc (name, collection: skills | knowledge | ...): owner or maintainer. " +
@@ -901,8 +902,11 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
       const name = String(a.name || loc.split(/[\\/]/).pop() || "").toLowerCase();
       const r = await ops.link(ctx, t, { ...P, name, kind, location: loc, about: a.about, auto: a.auto });
       return (
-        `${r.status} ${r.kind} '${r.name}'${r.location ? ` (${r.location})` : ""}. Whoever has it runs this on their machine, in a terminal: ` +
-        `npx -y sharedthink@latest link ${r.name}${r.kind === "folder" ? " <the folder>" : ""}. Then the others can ask about it (sharedthink_post type=question about=${r.name}).`
+        `${r.status} ${r.kind} '${r.name}'${r.location ? ` (${r.location})` : ""}. ` +
+        (r.kind === "repo"
+          ? "Every member who has it (a clone, or GitHub access) is linked at their machine's next sync: nobody needs to run anything. "
+          : `Whoever has it runs this on their machine, in a terminal: npx -y sharedthink@latest link ${r.name} <the folder>. `) +
+        `Then the others can ask about it (sharedthink_post type=question about=${r.name}).`
       );
     }
     case "unlink":

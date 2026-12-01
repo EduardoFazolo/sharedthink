@@ -939,7 +939,7 @@ export const hideSource = internalMutation({
   },
 });
 
-// A person says this machine has the source (or no longer has it). Sent by `sharedthink link`, which a person runs.
+// This machine has the source (or no longer has it). Sent by sync when it finds a repo source here, or by `sharedthink link`/`unlink`.
 export const haveSource = internalMutation({
   args: { tokenHash: v.string(), project: v.string(), name: v.string(), have: v.boolean() },
   handler: async (ctx, a) => {

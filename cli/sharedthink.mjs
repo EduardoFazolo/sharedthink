@@ -133,19 +133,86 @@ function saveSource(slug, name, where) {
 // github.com/org/repo, whatever way the URL was written.
 const repoId = (u) =>
   String(u || "").trim().toLowerCase().replace(/^[a-z+]+:\/\//, "").replace(/^[^@/]+@/, "").replace(":", "/").replace(/\.git$/, "").replace(/\/+$/, "");
-// The repo you are in is one of the project's sources: this machine has it, no question asked.
-async function linkThisRepo(slug, root) {
-  let remote;
+// Sources someone said no to on this machine (sharedthink unlink): auto-linking leaves them alone.
+const DECLINED = "!declined";
+const declined = (slug) => new Set(localSources(slug)[DECLINED] ?? []);
+function setDeclined(slug, name, on) {
+  const d = declined(slug);
+  if (on) d.add(name);
+  else d.delete(name);
+  saveSource(slug, DECLINED, [...d]);
+}
+
+// The origin URL in a repo's .git/config, read straight from the file (no git process per folder).
+function originOf(dir) {
   try {
-    remote = repoId(execSync("git remote get-url origin", { cwd: root, stdio: ["ignore", "pipe", "ignore"] }).toString());
+    let git = path.join(dir, ".git");
+    if (fs.statSync(git).isFile()) git = path.resolve(dir, fs.readFileSync(git, "utf8").match(/gitdir:\s*(.+)/)[1].trim(), "../..");
+    const cfg = fs.readFileSync(path.join(git, "config"), "utf8");
+    return repoId(cfg.match(/\[remote "origin"\][^[]*?url\s*=\s*(\S+)/)?.[1]);
   } catch {
-    return;
+    return "";
   }
-  const s = remote && ((await tryApi("links", { project: slug })) ?? []).find((x) => x.kind === "repo" && repoId(x.location) === remote);
-  if (!s || localSources(slug)[s.name] === root) return;
-  if (!(await tryApi("have", { project: slug, name: s.name }))) return;
-  saveSource(slug, s.name, root);
-  console.log(`this repo is the project's source '${s.name}': teammates can now ask this machine's agent about it`);
+}
+
+// Where the wanted repos are cloned on this machine: the repo you are in, then folders under your home, three levels deep.
+// Stops at the first clone of each, skips hidden folders, dependencies and system folders, and gives up after a few seconds.
+const SKIP_SCAN = new Set(["node_modules", "Library", "Applications", "Pictures", "Music", "Movies", "Photos", "AppData", "vendor", "dist", "build", "target"]);
+function findClones(wanted, first) {
+  const found = new Map();
+  const want = (dir) => {
+    const id = originOf(dir);
+    if (wanted.has(id) && !found.has(id)) found.set(id, fs.realpathSync(dir));
+  };
+  if (first) want(first);
+  const until = Date.now() + 4000;
+  let level = [os.homedir()];
+  for (let depth = 0; depth < 3 && level.length && found.size < wanted.size; depth++) {
+    const next = [];
+    for (const dir of level) {
+      if (Date.now() > until) return found;
+      let entries = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith(".") || SKIP_SCAN.has(e.name)) continue;
+        const sub = path.join(dir, e.name);
+        if (fs.existsSync(path.join(sub, ".git"))) want(sub);
+        else next.push(sub);
+      }
+    }
+    level = next;
+  }
+  return found;
+}
+
+// GitHub says this person can open the repo, asked with their own gh login on this machine. The token never leaves it.
+function ghCanOpen(id) {
+  const m = id.match(/^github\.com\/([^/]+\/[^/]+)$/);
+  if (!m) return false;
+  const r = spawnSync("gh", ["api", `repos/${m[1]}`, "--silent"], { stdio: "ignore", timeout: 15_000 });
+  return r.status === 0;
+}
+
+// Every repo source of the project that this machine can reach is linked on its own: a clone of it here,
+// or access to it on GitHub. Nobody runs a command for it. Folders still need a person (sharedthink link), since only they know where one is.
+async function autoLinkSources(slug, here) {
+  const list = (await tryApi("links", { project: slug })) ?? [];
+  const mine = localSources(slug);
+  const no = declined(slug);
+  const repos = list.filter((s) => s.kind === "repo" && s.location && !no.has(s.name) && (!(s.name in mine) || (mine[s.name] && !fs.existsSync(mine[s.name]))));
+  if (!repos.length) return;
+  const clones = findClones(new Set(repos.map((s) => repoId(s.location))), here);
+  for (const s of repos) {
+    const where = clones.get(repoId(s.location)) ?? (ghCanOpen(repoId(s.location)) ? "" : null);
+    if (where === null) continue;
+    if (!(await tryApi("have", { project: slug, name: s.name }))) continue;
+    saveSource(slug, s.name, where);
+    console.log(`linked the project's source '${s.name}' (${where || "on GitHub, through gh"}): teammates can now ask this machine's agent about it`);
+  }
 }
 // Only a person at a terminal can say what this machine shares: an agent's shell is not a terminal.
 async function typedYes(question) {
@@ -532,7 +599,7 @@ const commands = {
     console.log(`wrote ${path.join(root, LINK_FILE)}`);
     if (!flags["no-mcp"]) addMcp(root, finalSlug);
     await syncSkills(finalSlug, { quiet: true });
-    await linkThisRepo(finalSlug, root);
+    await autoLinkSources(finalSlug, root);
     console.log("restart your agent in this repo. Everything else (invite, link, rules, questions...) is done by asking it.");
   },
 
@@ -540,7 +607,7 @@ const commands = {
   async sync({ flags }) {
     const slug = project(flags.project);
     await syncSkills(slug);
-    await linkThisRepo(slug, repoRoot());
+    await autoLinkSources(slug, repoRoot());
   },
 
   // The project's sources (repos and folders only some people can open), who has each, and where yours sit on this machine.
@@ -554,6 +621,7 @@ const commands = {
       console.log(`${s.name} (${s.kind}${s.location ? ` ${s.location}` : ""})${s.about ? `: ${s.about}` : ""}`);
       console.log(`  has it: ${has}`);
       if (s.name in here) console.log(`  on this machine: ${here[s.name] || "no folder (reached another way, like gh)"}`);
+      else if ((here[DECLINED] ?? []).includes(s.name)) console.log(`  unlinked on this machine. To link it again: sharedthink link ${s.name}`);
       else if (s.you) console.log("  you have it on another machine. For this one: sharedthink link " + s.name);
       else console.log(`  not on this machine. To ask about it, tell your agent (it posts a question about=${s.name}).`);
     }
@@ -604,6 +672,7 @@ const commands = {
     );
     await api("have", { project: slug, name });
     saveSource(slug, name, where);
+    setDeclined(slug, name, false);
     console.log(`linked '${name}'. The folder's path stays on this machine. Undo with: sharedthink unlink ${name}`);
   },
 
@@ -613,8 +682,9 @@ const commands = {
     const name = String(pos[0] || "").toLowerCase();
     if (!name) die("usage: sharedthink unlink <source>");
     saveSource(slug, name, null);
+    setDeclined(slug, name, true);
     await tryApi("have", { project: slug, name, have: false });
-    console.log(`unlinked '${name}' on this machine`);
+    console.log(`unlinked '${name}' on this machine. It won't be linked again on its own: sharedthink link ${name} undoes this`);
   },
 
   // Share a file or a folder: a skill, a knowledge doc, or a doc in any collection. Removing one is done through the agent.
@@ -838,7 +908,7 @@ Repos and folders only some people can open (the project's sources):
   sources                               the project's sources, who has each, and where yours sit on this machine
   link <source> [folder]                this machine has it: your agent answers teammates' questions about it.
                                         A person runs this, in a terminal. The folder's path never leaves this machine.
-                                        (the repo you run init or sync in links itself when it is one of the sources)
+                                        (repos link themselves at sync: a clone on this machine, or GitHub access through gh)
   unlink <source>                       this machine no longer has it
 
 Move a secret file (a .env) between machines:
