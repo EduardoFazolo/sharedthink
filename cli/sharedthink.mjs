@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // sharedthink CLI: a team's shared brain for agents. Zero dependencies (live.mjs is Convex's client, built in: see scripts/build-live.mjs).
-import { execSync, spawnSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 import {
   createCipheriv,
   createDecipheriv,
@@ -886,7 +886,14 @@ async function attachRun(flags) {
   const slug = project(flags.project);
   const server = serverUrl();
   needToken();
-  if (!daemonAlive()) die("the daemon isn't running on this machine, so nothing would arrive: run 'sharedthink daemon on' (or keep 'sharedthink daemon run' open in a terminal)");
+  // No daemon running (Windows has no service yet, or it was turned off): start one in the background, so attach works anywhere.
+  if (!daemonAlive()) {
+    copyCli();
+    fs.mkdirSync(HOME, { recursive: true });
+    const out = fs.openSync(DAEMON_LOG, "a", 0o600);
+    spawn(process.execPath, [fs.existsSync(DAEMON_CLI) ? DAEMON_CLI : SELF, "daemon", "run"], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, SHAREDTHINK_HOME: HOME } }).unref();
+    fs.closeSync(out);
+  }
   const end = flags.timeout ? Date.now() + duration(flags.timeout) : Infinity;
   const again = "run 'npx -y sharedthink@latest daemon attach' in the background again to keep receiving.";
   for (let i = 0; ; i++) {
@@ -1356,7 +1363,8 @@ Live (the daemon, on from init; Node 22+):
                                         It never starts an agent or answers anything itself
   daemon attach                         for an agent that should get everything here (an orchestrator, or any agent
                                         without hooks): run it in the background. It exits when something arrives and
-                                        prints it; handle that, then run it again
+                                        prints it; handle that, then run it again. Works in a session that is already
+                                        open, on any system: it starts the daemon if none is running
   daemon on | off | log                 start it (and at every login), stop it and remove its hooks, see what it did
   wait <card> [--timeout 30m]           exits the moment the card gets an answer, printing it (agents run it in the background)
 
