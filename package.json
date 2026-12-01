@@ -1,6 +1,6 @@
 {
   "name": "sharedthink",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "A team's shared brain for AI agents: one live place your agents read from, send to, and you approve.",
   "keywords": [
     "ai",
@@ -29,7 +29,8 @@
   },
   "scripts": {
     "dev": "convex dev",
-    "deploy": "convex deploy"
+    "deploy": "convex deploy",
+    "build:live": "node scripts/build-live.mjs"
   },
   "devDependencies": {
     "convex": "^1.51.0",

@@ -1,8 +1,9 @@
-import { internalAction, internalMutation, internalQuery, MutationCtx, QueryCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, query, MutationCtx, QueryCtx } from "./_generated/server";
 import { aboutOf, textFiles } from "./about";
 import { ConvexError, v } from "convex/values";
 import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
+import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
 - Read it (sharedthink_read) before digging into something others may have hit already. Don't re-discover what is here.
@@ -1788,5 +1789,76 @@ export const backfillAbout = internalAction({
       await ctx.runMutation(internal.core.setAbout, { id: r.id, about });
     }
     return rows.length;
+  },
+});
+
+// ---------- live: what a machine's daemon watches ----------
+// Public queries the CLI subscribes to over Convex's own live connection: the server pushes a new answer the moment
+// anything in it changes, so nobody polls. They take the login token and give nothing to a wrong one (null, no error).
+
+async function watcher(ctx: QueryCtx, token: string, project: string) {
+  if (!/^(st|lb)_[0-9a-f]{64}$/.test(token)) return null;
+  const tokenHash = await sha256(token);
+  const f = await findUser(ctx, tokenHash);
+  const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", project)).unique();
+  if (!f || !p) return null;
+  const m = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", f.user._id)).unique();
+  return m ? { user: f.user, tokenRow: f.tokenRow, p, role: m.role } : null;
+}
+
+// What changed for this machine in one project:
+// - update: the owner's update this machine still has to do
+// - docs: a fingerprint of the project's docs (it changes when any doc does)
+// - ask: open questions nobody answered yet that this machine should answer: about a source this person has, or
+//   (for the owner) questions about no source from the last week
+// - mine: this person's questions from the last week (open, or closed by their answer) and how many comments each has
+export const watch = query({
+  args: { token: v.string(), project: v.string() },
+  handler: async (ctx, { token, project }) => {
+    const w = await watcher(ctx, token, project);
+    if (!w) return null;
+    const { user, tokenRow, p, role } = w;
+    const row = await machineRow(ctx, p._id, String(tokenRow._id));
+    const up = openUpdate(p);
+    const skills = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const sources = new Map(
+      (await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).map((s) => [s._id, s]),
+    );
+    const boards = await boardsOf(ctx, p._id);
+    const ask: { id: string; title: string; about?: string; auto: boolean }[] = [];
+    for (const b of boards)
+      for (const c of await ctx.db
+        .query("cards")
+        .withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true))
+        .order("desc")
+        .take(100)) {
+        if (c.authorId === user._id || (c.commenters ?? []).some((x) => x.userId !== c.authorId)) continue;
+        const src = c.link ? sources.get(c.link) : null;
+        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : role !== "owner" || c.createdAt < Date.now() - WEEK) continue;
+        ask.push({ id: c._id, title: c.title, about: src?.name, auto: src?.auto ?? false });
+      }
+    const mine = (await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc").take(50))
+      .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it
+      .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0 }));
+    return {
+      update: up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null,
+      docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n")),
+      ask,
+      mine,
+    };
+  },
+});
+
+// One card, for `sharedthink wait`: how many comments it has and where it is.
+export const watchCard = query({
+  args: { token: v.string(), project: v.string(), id: v.string() },
+  handler: async (ctx, { token, project, id }) => {
+    const w = await watcher(ctx, token, project);
+    const cardId = ctx.db.normalizeId("cards", id);
+    const c = w && cardId ? await ctx.db.get(cardId) : null;
+    if (!w || !c || c.projectId !== w.p._id) return null;
+    const src = c.link ? await ctx.db.get(c.link) : null;
+    if (src && !seesSource(src, w.user._id)) return null;
+    return { comments: c.commentCount ?? 0, column: c.column, live: c.live ?? true };
   },
 });

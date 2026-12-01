@@ -11,7 +11,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.9.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.10.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "10";
 const LOGIN_MINUTES = 10;
@@ -456,6 +456,12 @@ http.route({
   method: "GET",
   handler: httpAction(async () => new Response(apiDocs(), { headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" } })),
 });
+// Where the live connection goes (the CLI's daemon and `wait` subscribe there instead of polling).
+http.route({
+  path: "/api/live",
+  method: "GET",
+  handler: httpAction(async () => json({ url: process.env.CONVEX_CLOUD_URL, queries: { project: "core:watch", card: "core:watchCard" } })),
+});
 
 for (const [name, op] of Object.entries(ops)) {
   http.route({
@@ -738,7 +744,10 @@ async function postText(ctx: ActionCtx, t: string | undefined, project: string, 
   if (r.status === "plus_one") return `+1 on card ${r.id} (x${r.count})`;
   return (
     `${r.type} card ${r.id} posted to ${r.board}/${r.column}` +
-    (r.to ? `: sent to ${r.to}. Check later with sharedthink_read type=question mine=true` : "")
+    (r.to ? `: sent to ${r.to}. Check later with sharedthink_read type=question mine=true` : "") +
+    (r.type === "question"
+      ? `\nTo get the answer the moment it lands, run this in the background (it exits with the answer, 30 minutes at most): npx -y sharedthink@latest wait ${r.id}`
+      : "")
   );
 }
 
