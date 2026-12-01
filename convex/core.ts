@@ -1825,17 +1825,19 @@ export const watch = query({
       (await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).map((s) => [s._id, s]),
     );
     const boards = await boardsOf(ctx, p._id);
-    const ask: { id: string; title: string; about?: string; auto: boolean }[] = [];
+    const ask: { id: string; title: string; about?: string; auto: boolean; own?: boolean }[] = [];
     for (const b of boards)
       for (const c of await ctx.db
         .query("cards")
         .withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true))
         .order("desc")
         .take(100)) {
-        if (c.authorId === user._id || (c.commenters ?? []).some((x) => x.userId !== c.authorId)) continue;
+        const own = c.authorId === user._id;
+        if (own ? (c.commentCount ?? 0) > 0 : (c.commenters ?? []).some((x) => x.userId !== c.authorId)) continue;
         const src = c.link ? sources.get(c.link) : null;
-        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : role !== "owner" || c.createdAt < Date.now() - WEEK) continue;
-        ask.push({ id: c._id, title: c.title, about: src?.name, auto: src?.auto ?? false });
+        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : own || role !== "owner" || c.createdAt < Date.now() - WEEK) continue;
+        // own: this person asked it themselves, from another of their machines. Only a machine that has the source answers.
+        ask.push({ id: c._id, title: c.title, about: src?.name, auto: src?.auto ?? false, ...(own ? { own: true } : {}) });
       }
     const mine = (await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc").take(50))
       .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it

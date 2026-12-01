@@ -725,9 +725,14 @@ async function daemonRun() {
       inbox.push({ key: `update:${v.update.n}`, text: `the owner posted update #${v.update.n} for this machine: sharedthink_read shows it.` });
       notify("sharedthink", `${w.slug}: the owner posted an update for this machine. Your agent shows it in the next session.`);
     }
-    const fresh = v.ask.filter((x) => !st.asked[x.id]);
-    for (const x of fresh) st.asked[x.id] = Date.now();
-    for (const id of Object.keys(st.asked)) if (!v.ask.some((x) => x.id === id)) delete st.asked[id];
+    // A question this person asked from another of their machines: only a machine that has the source here takes it.
+    const here = readJson(SOURCES)?.[w.server]?.[w.slug] ?? {};
+    const ask = v.ask.filter((x) => !x.own || (x.about in here && !(here[DECLINED] ?? []).includes(x.about)));
+    const fresh = ask.filter((x) => !st.asked[x.id]);
+    st.handled ??= {};
+    for (const x of fresh) st.asked[x.id] = st.handled[x.id] = Date.now();
+    for (const id of Object.keys(st.asked)) if (!ask.some((x) => x.id === id)) delete st.asked[id];
+    for (const id of Object.keys(st.handled)) if (st.handled[id] < Date.now() - 7 * 86400_000) delete st.handled[id];
     const unattended = fresh.filter((x) => x.auto || !x.about); // the human set this source to answer without them, or it's the owner's own board
     const needHuman = fresh.filter((x) => !unattended.includes(x));
     const canRun = cfg.mode === "run" && !!agentRun(cfg) && !attached(w.server, w.slug);
@@ -744,7 +749,7 @@ async function daemonRun() {
       });
     if (needHuman.length) notify("sharedthink", `${w.slug}: ${needHuman.length === 1 ? `a question waits for you: ${needHuman[0].title}` : `${needHuman.length} questions wait for you`}`);
     for (const x of v.mine) {
-      if (!first && x.comments > (st.mine[x.id] ?? 0))
+      if (!first && x.comments > (st.mine[x.id] ?? 0) && !st.handled[x.id]) // not the answer this machine just gave
         inbox.push({ key: `answer:${x.id}:${x.comments}`, text: `your question "${x.title}" got an answer (card ${x.id}): sharedthink_read id=${x.id}.` });
       st.mine[x.id] = x.comments;
     }
