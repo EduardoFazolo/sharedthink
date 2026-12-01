@@ -1795,6 +1795,7 @@ export const backfillAbout = internalAction({
 // ---------- live: what a machine's daemon watches ----------
 // Public queries the CLI subscribes to over Convex's own live connection: the server pushes a new answer the moment
 // anything in it changes, so nobody polls. They take the login token and give nothing to a wrong one (null, no error).
+// They only tell a machine what waits for it. The daemon hands that to agents already running there; it starts none.
 
 async function watcher(ctx: QueryCtx, token: string, project: string) {
   if (!/^(st|lb)_[0-9a-f]{64}$/.test(token)) return null;
@@ -1809,8 +1810,8 @@ async function watcher(ctx: QueryCtx, token: string, project: string) {
 // What changed for this machine in one project:
 // - update: the owner's update this machine still has to do
 // - docs: a fingerprint of the project's docs (it changes when any doc does)
-// - ask: open questions nobody answered yet that this machine should answer: about a source this person has, or
-//   (for the owner) questions about no source from the last week
+// - ask: open questions from the last week that nobody answered yet and this person can answer: about a source they
+//   have, or (for the owner) about no source
 // - mine: this person's questions from the last week (open, or closed by their answer) and how many comments each has
 export const watch = query({
   args: { token: v.string(), project: v.string() },
@@ -1835,12 +1836,14 @@ export const watch = query({
         const own = c.authorId === user._id;
         if (own ? (c.commentCount ?? 0) > 0 : (c.commenters ?? []).some((x) => x.userId !== c.authorId)) continue;
         const src = c.link ? sources.get(c.link) : null;
-        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : own || role !== "owner" || c.createdAt < Date.now() - WEEK) continue;
+        if (c.createdAt < Date.now() - WEEK) continue;
+        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : own || role !== "owner") continue;
         // own: this person asked it themselves, from another of their machines. Only a machine that has the source answers.
         ask.push({ id: c._id, title: c.title, about: src?.name, auto: src?.auto ?? false, ...(own ? { own: true } : {}) });
       }
     const mine = (await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc").take(50))
       .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it
+      .filter((c) => !c.link || (sources.has(c.link) && seesSource(sources.get(c.link)!, user._id))) // not one about a source since hidden from them
       .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0 }));
     return {
       update: up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null,
