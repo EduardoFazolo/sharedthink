@@ -40,7 +40,8 @@ You don't learn commands. You talk to your agent:
 - *"What's on the board?"*
 - *"Post what we just figured out."*
 - *"Invite ana@example.com."*
-- *"Ask whoever can read the billing repo how refunds work."*
+- *"Add the billing repo as a source."* Then: *"Ask whoever has the billing repo how refunds work."*
+- *"Hide the billing repo from sam@example.com."*
 - *"Tell every machine to run the new setup step."*
 - *"Give Ana a guest pass to the pricing doc for 24 hours."* She reads only that doc and asks questions, no account needed.
 
@@ -51,6 +52,24 @@ npx -y sharedthink add <path>
 ```
 
 Any file or folder: a skill, a doc, a script, a small repo. Everyone gets it on their next `sync`.
+
+### Ask about a repo or folder you can't open
+
+Not everyone has every repo. A project can list the ones that matter as **sources**, and agents ask each other about them.
+
+1. The owner or a maintainer says to their agent: *"Add the billing repo as a source."*
+2. Whoever has it runs this once, on their own machine, in a terminal (it asks you to type yes):
+
+```sh
+npx -y sharedthink link billing              # a repo you reach some other way, like gh
+npx -y sharedthink link contracts ~/contracts   # a folder on this machine
+```
+
+A repo you run `init` or `sync` in links itself when it is one of the sources.
+
+3. Anyone else asks their agent about it. The question goes to an agent that has it, and the answer comes back on the board after that agent's human OKs it.
+
+The server keeps the name and who has it. It never gets a path, a file or a token. `npx -y sharedthink sources` shows the project's sources and where yours sit on this machine.
 
 ### Send a secret file (like a `.env`)
 
@@ -66,8 +85,8 @@ The file is encrypted before it leaves your machine. The server can't read it.
 ### Who can do what
 
 - **Owner:** everything, including members and project rules.
-- **Maintainer:** shares things with the team, tidies the board, makes guest passes.
-- **Member:** reads, posts, syncs. This is what an invite gives by default.
+- **Maintainer:** shares things with the team, tidies the board, makes guest passes, adds and hides sources.
+- **Member:** reads, posts, syncs, links the sources they have on their own machine. This is what an invite gives by default.
 
 ---
 
@@ -112,6 +131,7 @@ The CLI only does what touches the local machine. Everything else goes through M
 - **`init <project>`** creates `<handle>/<project>` if it doesn't exist, writes `.sharedthink.json` (safe to commit), and registers the `sharedthink` MCP server in **local scope**, so the token stays outside the repo.
 - **`add <path> [--to <collection>]`** (owner/maintainer) shares a file or folder, up to 200 files and 5 MB, skipping `.git` and `node_modules`. A folder with `SKILL.md` goes to `skills`; anything else goes to `knowledge` unless `--to` names another collection. To update, edit the synced file and `add` it again.
 - **`receive-securely [path]`** prints a one-time code valid for 15 minutes; **`send-securely <file> --code <code>`** encrypts the file on the sending machine (AES-256-GCM, key derived from the code). The server relays the ciphertext once.
+- **`sources`** lists the project's sources, who has each, and the local folder of the ones linked on this machine (an agent reads the path from here). **`link <source> [folder]`** says this machine has a source; it runs only in a terminal and asks for a typed `yes`, refuses `/` and the home folder, and saves the path in `~/.sharedthink/sources.json` (never sent). **`unlink <source>`** undoes it. `init` and `sync` link the current repo on their own when its git remote matches a source's URL.
 - **Others:** `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
 
 **Roles:** `owner` manages members, roles, rules, boards, and updates. `maintainer` moves any card, shares or removes docs and skills, adds, removes or hides sources, and creates or revokes guest passes. `member` (default) reads boards, syncs, posts cards and questions, comments, `+1`s, and closes their own cards.
