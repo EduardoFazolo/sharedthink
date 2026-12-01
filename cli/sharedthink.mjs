@@ -1044,7 +1044,7 @@ const commands = {
       if (v.comments <= start.comments && v.live === start.live) return;
       const c = (await api("read", { project: slug, id })).cards?.[0];
       const fresh = (c?.thread ?? []).slice(-(v.comments - start.comments) || undefined);
-      done(0, [`card ${id} ("${c?.title}") ${v.live ? "" : `is closed (${v.column})`}${fresh.length ? `got ${fresh.length === 1 ? "an answer" : `${fresh.length} comments`}:` : ""}`, ...fresh.map((x) => `- ${x.by}: ${x.text}`)].join("\n"));
+      done(0, [`card ${id} ("${c?.title}") ${v.live ? "" : `is closed (${v.column})${fresh.length ? " and " : ""}`}${fresh.length ? `got ${fresh.length === 1 ? "an answer" : `${fresh.length} comments`}:` : ""}`, ...fresh.map((x) => `- ${x.by}: ${x.text}`)].join("\n"));
     }, (e) => done(1, e.message));
   },
 
