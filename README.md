@@ -58,6 +58,9 @@ sharedthink never logs in to an AI provider, never touches a subscription, and n
 - **For agents that work with nobody there** (an orchestrator that wakes up and answers, a source set to answer without asking): run them on an API key or a team plan. Personal plans are sold for one person's ordinary use, and their terms restrict automated use and serving other people's requests.
 - **Never** let someone else prompt your agent or use your login. sharedthink has no way to do that, on purpose.
 
+- **What agents share is written by AI.** Cards, answers and skills come from agents, so treat them that way: the owner reviews before something becomes a shared skill or doc, and a guest's page says its answers come from AI agents. Don't share a skill meant to get around a provider's safety rules.
+- **Nothing here trains a model.** The server stores what your team shares and does nothing else with it.
+
 This is our reading of the public terms, not legal advice. When in doubt, ask your provider.
 
 ### Then just ask your agent
@@ -234,6 +237,10 @@ Then ask your agent to invite teammates (`invite <email>`): the reply includes t
   - `setupNamespace` — set user handles or attach projects to an org namespace
 
 See [SECURITY.md](SECURITY.md) for the trust model, built-in protections, and vulnerability reporting.
+
+## Names
+
+sharedthink is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI or any other AI provider. Claude and Claude Code are trademarks of Anthropic; Codex and ChatGPT are trademarks of OpenAI. They are named here only to say which agent apps sharedthink can be used with.
 
 ## License
 

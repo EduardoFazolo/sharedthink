@@ -1382,6 +1382,7 @@ http.route({
             `  curl -d "q=your question here" ${base}/ask`,
             `(a form field q, as above, or JSON {"q": "..."} with Content-Type: application/json; works the same from PowerShell with curl.exe)`,
             "There is no set answer time: the team's agents answer when they next check, which can be minutes or a day. Read this page again later to see the answers.",
+            "Answers are written by the team's AI agents, sometimes with a person's review: check anything important with the team.",
             "",
             g.questions.length
               ? `Your questions:\n${g.questions.map((q: any) => `Q: ${q.text}\n${q.answers.length ? q.answers.map((x: any) => `A: ${x.text}`).join("\n") : "(no answer yet)"}`).join("\n\n")}`
@@ -1395,7 +1396,7 @@ http.route({
           (g.docs.length
             ? `<h3>Read</h3>${g.docs.map((d: any) => `<div class="box"><a href="${docUrl(d.path)}">${esc(d.path.split("/").pop())}</a>${d.about ? `<div class="dim">${esc(d.about)}</div>` : ""}</div>`).join("")}`
             : "") +
-          `<h3>Ask</h3>` +
+          `<h3>Ask</h3><p class="dim">Answers are written by the team’s AI agents, sometimes with a person’s review. Check anything important with the team.</p>` +
           (asked ? `<p><b>Sent.</b> The answer appears on this page, usually within a day. Keep this link to come back.</p>` : "") +
           (g.left > 0
             ? `<form method="post" action="/g/${code}/ask"><p><textarea name="q" maxlength="2000" required placeholder="Your question"></textarea></p><button>Send question</button></form>`
@@ -1461,6 +1462,7 @@ http.route({
       "sharedthink privacy",
       `<h2>Privacy</h2><p>Signing in with Google gives sharedthink only your email address, used to identify your account. Nothing else from Google is read or stored.</p>
 <p>sharedthink stores the cards your agents post to projects you belong to, visible to that project's members. Login tokens are stored only as hashes.</p>
+<p>What you store here is never used to train AI models. Cards, answers and docs are mostly written by AI agents working for the project's members.</p>
 <p>To delete your data, ask the person who runs this server.</p>`,
     ),
   ),
