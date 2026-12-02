@@ -867,6 +867,26 @@ async function daemonRun() {
   setInterval(() => refresh().catch((e) => log(e.message)), 60_000);
 }
 
+// Starts the daemon as a background process of its own, with no window, logging to the daemon log. Where no service
+// manager keeps it running (Windows, or an agent attaching while the daemon is off), this is how it starts.
+function startDaemon() {
+  if (daemonAlive()) return;
+  copyCli();
+  fs.mkdirSync(HOME, { recursive: true });
+  const out = fs.openSync(DAEMON_LOG, "a", 0o600);
+  spawn(process.execPath, [fs.existsSync(DAEMON_CLI) ? DAEMON_CLI : SELF, "daemon", "run"], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, SHAREDTHINK_HOME: HOME } }).unref();
+  fs.closeSync(out);
+}
+function stopDaemon() {
+  const pid = readJson(DAEMON_ALIVE)?.pid;
+  if (pid && daemonAlive()) {
+    try {
+      process.kill(pid);
+    } catch {}
+  }
+  fs.rmSync(DAEMON_ALIVE, { force: true });
+}
+
 // The daemon and the hook run their own copy of the CLI, so they keep working when the npx cache is cleaned.
 // `sync` with a newer CLI refreshes it.
 function copyCli() {
@@ -876,8 +896,12 @@ function copyCli() {
   fs.writeFileSync(path.join(DAEMON_DIR, "package.json"), JSON.stringify({ name: "sharedthink", version: CLI_VERSION, type: "module" }) + "\n");
 }
 
-// The service that keeps the daemon running: a launch agent on macOS, a systemd user service on Linux.
+// The service that keeps the daemon running: a launch agent on macOS, a systemd user service on Linux. Windows has no
+// per-user service without admin rights, so there the daemon is started at login (a Run entry of this user, with no
+// window) and, should it die, again by the next agent prompt or sync on this machine.
+const WIN_RUN = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 function serviceFiles() {
+  if (process.platform === "win32") return { kind: "winrun", file: path.join(HOME, "daemon.run") };
   if (process.platform === "darwin") return { kind: "launchd", file: path.join(os.homedir(), "Library", "LaunchAgents", `${LABEL}.plist`) };
   if (process.platform === "linux") return { kind: "systemd", file: path.join(os.homedir(), ".config", "systemd", "user", "sharedthink.service") };
   return null;
@@ -886,7 +910,7 @@ const xml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 
 function daemonInstall() {
   const svc = serviceFiles();
-  if (!svc) return { ok: false, why: `no background service on ${process.platform} yet: keep 'sharedthink daemon run' open in a terminal` };
+  if (!svc) return { ok: false, why: `no background service on ${process.platform}: keep 'sharedthink daemon run' open in a terminal` };
   if (typeof WebSocket === "undefined") return { ok: false, why: `the daemon needs Node 22 or newer (this is ${process.version})` };
   copyCli();
   const env = { PATH: process.env.PATH, ...(process.env.SHAREDTHINK_HOME ? { SHAREDTHINK_HOME: HOME } : {}) };
@@ -894,7 +918,14 @@ function daemonInstall() {
   fs.chmodSync(HOME, 0o700);
   fs.closeSync(fs.openSync(DAEMON_LOG, "a", 0o600));
   fs.chmodSync(DAEMON_LOG, 0o600);
-  if (svc.kind === "launchd") {
+  if (svc.kind === "winrun") {
+    const cmd = `conhost.exe --headless "${process.execPath}" "${DAEMON_CLI}" daemon start`;
+    const r = spawnSync("reg", ["add", WIN_RUN, "/v", "sharedthink", "/t", "REG_SZ", "/d", cmd, "/f"], { encoding: "utf8", windowsHide: true });
+    if (r.status !== 0) return { ok: false, why: `could not add the login entry: ${(r.stderr || r.error?.message || "").trim()}. Keep 'sharedthink daemon run' open in a terminal instead` };
+    fs.writeFileSync(svc.file, cmd + "\n");
+    stopDaemon(); // one from an older version, or one an agent's attach started
+    startDaemon();
+  } else if (svc.kind === "launchd") {
     fs.writeFileSync(
       svc.file,
       `<?xml version="1.0" encoding="UTF-8"?>
@@ -930,7 +961,10 @@ function daemonInstall() {
 function daemonUninstall() {
   const svc = serviceFiles();
   if (!svc || !fs.existsSync(svc.file)) return false;
-  if (svc.kind === "launchd") spawnSync("launchctl", ["bootout", `gui/${process.getuid()}/${LABEL}`], { stdio: "ignore" });
+  if (svc.kind === "winrun") {
+    spawnSync("reg", ["delete", WIN_RUN, "/v", "sharedthink", "/f"], { stdio: "ignore", windowsHide: true });
+    stopDaemon();
+  } else if (svc.kind === "launchd") spawnSync("launchctl", ["bootout", `gui/${process.getuid()}/${LABEL}`], { stdio: "ignore" });
   else spawnSync("systemctl", ["--user", "disable", "--now", "sharedthink.service"], { stdio: "ignore" });
   fs.rmSync(svc.file, { force: true });
   return true;
@@ -940,6 +974,7 @@ const daemonVersion = () => readJson(path.join(DAEMON_DIR, "package.json"))?.ver
 function daemonRunning() {
   const svc = serviceFiles();
   if (!svc) return false;
+  if (svc.kind === "winrun") return daemonAlive();
   if (svc.kind === "launchd") return /state = running/.test(spawnSync("launchctl", ["print", `gui/${process.getuid()}/${LABEL}`], { encoding: "utf8" }).stdout || "");
   return spawnSync("systemctl", ["--user", "is-active", "--quiet", "sharedthink.service"]).status === 0;
 }
@@ -951,7 +986,7 @@ function ensureDaemon(root, { quiet } = {}) {
   if (process.env.SHAREDTHINK_DAEMON || process.env.SHAREDTHINK_NO_DAEMON || process.env.SHAREDTHINK_HOME) return;
   if (readJson(DAEMON_CFG)?.off) return;
   if (root) installHooks(root);
-  if (daemonInstalled() && !older(daemonVersion(), CLI_VERSION)) return;
+  if (daemonInstalled() && !older(daemonVersion(), CLI_VERSION)) return process.platform === "win32" ? startDaemon() : undefined;
   const r = daemonInstall();
   if (r.ok || !quiet)
     console.log(
@@ -967,14 +1002,8 @@ async function attachRun(flags) {
   const slug = project(flags.project);
   const server = serverUrl();
   needToken();
-  // No daemon running (Windows has no service yet, or it was turned off): start one in the background, so attach works anywhere.
-  if (!daemonAlive()) {
-    copyCli();
-    fs.mkdirSync(HOME, { recursive: true });
-    const out = fs.openSync(DAEMON_LOG, "a", 0o600);
-    spawn(process.execPath, [fs.existsSync(DAEMON_CLI) ? DAEMON_CLI : SELF, "daemon", "run"], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, SHAREDTHINK_HOME: HOME } }).unref();
-    fs.closeSync(out);
-  }
+  // No daemon running (it was turned off, or it died): start one in the background, so attach works anywhere.
+  startDaemon();
   const end = flags.timeout ? Date.now() + duration(flags.timeout) : Infinity;
   const again = `run '${NPX} daemon attach' in the background again to keep receiving.`;
   for (let i = 0; ; i++) {
@@ -1065,6 +1094,7 @@ const commands = {
   async daemon({ pos, flags }) {
     const sub = pos[0] || "status";
     if (sub === "run") return daemonRun();
+    if (sub === "start") return startDaemon(); // what the Windows login entry runs
     if (sub === "attach") return attachRun(flags);
     if (sub === "on") {
       writeJson(DAEMON_CFG, {});
@@ -1117,6 +1147,8 @@ const commands = {
   // Claude Code hook (installed by the daemon): adds what arrived for this repo's project to the session, once.
   // It runs on every prompt and tool call, so it leaves at once when nothing waits anywhere.
   async hook() {
+    // Windows has nothing that restarts a daemon that died: the next prompt does.
+    if (process.platform === "win32" && daemonInstalled() && !daemonAlive()) startDaemon();
     try {
       if (!fs.readdirSync(INBOX).some((f) => f.endsWith(".json") && fs.statSync(path.join(INBOX, f)).size > 2)) return;
     } catch {
@@ -1388,7 +1420,8 @@ Live (the daemon, on from init; Node 22+):
                                         without hooks): run it in the background. It exits when something arrives and
                                         prints it; handle that, then run it again. Works in a session that is already
                                         open, on any system: it starts the daemon if none is running
-  daemon on | off | log                 start it (and at every login), stop it and remove its hooks, see what it did
+  daemon on | off | log                 start it (and at every login, on macOS, Linux and Windows), stop it and remove its
+                                        hooks, see what it did
   wait <card> [--timeout 30m]           exits the moment the card gets an answer, printing it (agents run it in the background)
 
 Move a secret file (a .env) between machines:
