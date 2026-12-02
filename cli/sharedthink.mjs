@@ -635,6 +635,7 @@ const DAEMON_DIR = path.join(HOME, "daemon"); // the daemon runs its own copy of
 const DAEMON_CLI = path.join(DAEMON_DIR, "cli", "sharedthink.mjs");
 const DAEMON_CFG = path.join(HOME, "daemon.json"); // { off: true } after 'daemon off', so init and sync leave it off
 const DAEMON_STATE = path.join(HOME, "daemon-state.json"); // what was already handed over, per project
+const DAEMON_START = path.join(HOME, "daemon.start"); // a start is under way (or was, in the last 30 seconds)
 const DAEMON_ALIVE = path.join(HOME, "daemon.alive"); // { pid, at }: the running daemon, touched every minute
 const DAEMON_LOG = path.join(HOME, "daemon.log");
 const INBOX = path.join(HOME, "inbox"); // per project: what arrived and no agent took yet
@@ -770,7 +771,14 @@ function watchedRepos() {
 
 async function daemonRun() {
   if (daemonAlive() && readJson(DAEMON_ALIVE).pid !== process.pid) die("the daemon is already running on this machine (sharedthink daemon shows it)");
-  const beat = () => writeAtomic(DAEMON_ALIVE, { pid: process.pid, at: Date.now() });
+  const beat = () => {
+    // Two started at the same moment, or this one was stuck long enough to look dead: the other one stays.
+    if (readJson(DAEMON_ALIVE)?.pid !== process.pid && daemonAlive()) {
+      log("another daemon runs on this machine: this one stops");
+      process.exit(0);
+    }
+    writeAtomic(DAEMON_ALIVE, { pid: process.pid, at: Date.now() });
+  };
   beat();
   copyCli();
   try {
@@ -871,13 +879,25 @@ async function daemonRun() {
 // manager keeps it running (Windows, or an agent attaching while the daemon is off), this is how it starts.
 function startDaemon() {
   if (daemonAlive()) return;
-  copyCli();
   fs.mkdirSync(HOME, { recursive: true });
+  // One start at a time, and not again within 30 seconds: several hooks ask at once, and a daemon that dies at start
+  // must not be started again on every prompt.
+  try {
+    if (fs.statSync(DAEMON_START).mtimeMs > Date.now() - 30_000) return;
+    fs.rmSync(DAEMON_START, { force: true });
+  } catch {}
+  try {
+    fs.closeSync(fs.openSync(DAEMON_START, "wx"));
+  } catch {
+    return;
+  }
+  copyCli();
   const out = fs.openSync(DAEMON_LOG, "a", 0o600);
-  spawn(process.execPath, [fs.existsSync(DAEMON_CLI) ? DAEMON_CLI : SELF, "daemon", "run"], { detached: true, stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, SHAREDTHINK_HOME: HOME } }).unref();
+  spawn(process.execPath, [fs.existsSync(DAEMON_CLI) ? DAEMON_CLI : SELF, "daemon", "run"], { detached: true, cwd: HOME, stdio: ["ignore", out, out], windowsHide: true, env: { ...process.env, SHAREDTHINK_HOME: HOME } }).unref();
   fs.closeSync(out);
 }
 function stopDaemon() {
+  fs.rmSync(DAEMON_START, { force: true });
   const pid = readJson(DAEMON_ALIVE)?.pid;
   if (pid && daemonAlive()) {
     try {
@@ -890,7 +910,7 @@ function stopDaemon() {
 // The daemon and the hook run their own copy of the CLI, so they keep working when the npx cache is cleaned.
 // `sync` with a newer CLI refreshes it.
 function copyCli() {
-  if (SELF === DAEMON_CLI) return;
+  if (SELF === DAEMON_CLI || older(CLI_VERSION, daemonVersion())) return; // never an older copy over a newer one
   fs.mkdirSync(path.join(DAEMON_DIR, "cli"), { recursive: true });
   for (const f of ["sharedthink.mjs", "live.mjs"]) fs.copyFileSync(path.join(path.dirname(SELF), f), path.join(DAEMON_DIR, "cli", f));
   fs.writeFileSync(path.join(DAEMON_DIR, "package.json"), JSON.stringify({ name: "sharedthink", version: CLI_VERSION, type: "module" }) + "\n");
@@ -960,13 +980,19 @@ function daemonInstall() {
 }
 function daemonUninstall() {
   const svc = serviceFiles();
-  if (!svc || !fs.existsSync(svc.file)) return false;
+  const had = !!svc && fs.existsSync(svc.file);
+  if (svc) fs.rmSync(svc.file, { force: true }); // first: from here on nothing starts it again
+  if (!had) {
+    // Not on, but one an agent's attach started may be running.
+    const alive = daemonAlive();
+    stopDaemon();
+    return alive;
+  }
   if (svc.kind === "winrun") {
     spawnSync("reg", ["delete", WIN_RUN, "/v", "sharedthink", "/f"], { stdio: "ignore", windowsHide: true });
     stopDaemon();
   } else if (svc.kind === "launchd") spawnSync("launchctl", ["bootout", `gui/${process.getuid()}/${LABEL}`], { stdio: "ignore" });
   else spawnSync("systemctl", ["--user", "disable", "--now", "sharedthink.service"], { stdio: "ignore" });
-  fs.rmSync(svc.file, { force: true });
   return true;
 }
 const daemonInstalled = () => !!serviceFiles() && fs.existsSync(serviceFiles().file);

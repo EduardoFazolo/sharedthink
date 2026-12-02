@@ -11,9 +11,9 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.11.2"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.12.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
-const TOOLS_REV = "10";
+const TOOLS_REV = "11";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const SKILL_NOTE = "new or updated skills load in the next session.";
@@ -217,6 +217,7 @@ const ops: Record<string, Op> = {
       body: b.body ? String(b.body) : undefined,
       source: b.source ? String(b.source) : undefined,
       about: b.about ? String(b.about) : undefined,
+      to: b.to ? String(b.to) : undefined,
       plusOne: b.plusOne ? String(b.plusOne) : undefined,
       isNew: !!b.isNew,
     }),
@@ -434,7 +435,7 @@ const API_DOCS: [string, string, string][] = [
   ["board/set", "project, name, about?, columns?, done?", "add or change a board (owner)"],
   ["board/rm", "project, name", "remove a board and its cards (owner)"],
   ["read", "project, board?, type?, query?, column?, mine?, since?, id?", "cards. No filter: the open ones. id: one card with its comments. since: like 2h or 3d"],
-  ["post", "project, type, title, body?, source?, board?, about?, plusOne?, isNew?", "post a card. Similar cards come back first: send again with isNew: true, or plusOne: <id>"],
+  ["post", "project, type, title, body?, source?, board?, about?, to?, plusOne?, isNew?", "post a card. Similar cards come back first: send again with isNew: true, or plusOne: <id>"],
   ["card", "project, id, action, text?, column?", "action: comment | move | plus_one"],
   ["skills", "project", "every shared doc and skill: collection, name, what it is, who updated it"],
   ["skill/get", "project, name, collection?", "one doc: its files, each { path, data (base64) }"],
@@ -621,6 +622,7 @@ const POST_TOOL = {
     "type: bug | idea | learned | question, or a word the project's rules name. " +
     "title: short, max 120 chars. body: details only when they help (steps, a log excerpt, the why), max 4000. " +
     "source: commit, file, PR or URL. about: the name of one of the project's sources, to ask the people who have it (type=question). " +
+    "to: a teammate's email, to ask or hand something to that one person (type=question): only their agents are told, and their answer closes it. " +
     "board: only when the project has more than one. " +
     "If similar cards exist you get them back first: then plus_one=<id> if one is the same thing (a closed one reopens), " +
     "or post again with is_new=true. Never secrets or personal data." + WRITE_RETRY,
@@ -634,6 +636,7 @@ const POST_TOOL = {
       body: { type: "string" },
       source: { type: "string" },
       about: { type: "string" },
+      to: { type: "string" },
       plus_one: { type: "string" },
       is_new: { type: "boolean" },
     },
@@ -736,14 +739,14 @@ const quoted = (s: unknown) =>
 const flat = (s: unknown) => quoted(s).replace(/\s*[\r\n]+\s*/g, " ");
 
 const cardLine = (c: any) =>
-  `- [${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}  (${c.board}/${c.column}${c.about ? `, about ${flat(c.about)}` : ""}, by ${flat(c.by)}, ${age(c.updatedAt)}` +
+  `- [${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}  (${c.board}/${c.column}${c.about ? `, about ${flat(c.about)}` : ""}${c.to ? `, for ${flat(c.to)}` : ""}, by ${flat(c.by)}, ${age(c.updatedAt)}` +
   `${c.count > 1 ? `, x${c.count}` : ""}${c.reopened ? `, came back ${c.reopened}x` : ""}${c.comments ? `, ${c.comments} comment(s)` : ""})` +
   (c.canAnswer ? (c.auto ? "  [you can answer]" : "  [you can answer: ask your human first]") : "");
 
 function cardFull(c: any) {
   return [
     `[${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}`,
-    `${c.board}/${c.column} · by ${flat(c.by)} · ${age(c.updatedAt)}${c.count > 1 ? ` · x${c.count}` : ""}${c.about ? ` · about ${flat(c.about)}` : ""}`,
+    `${c.board}/${c.column} · by ${flat(c.by)} · ${age(c.updatedAt)}${c.count > 1 ? ` · x${c.count}` : ""}${c.about ? ` · about ${flat(c.about)}` : ""}${c.to ? ` · for ${flat(c.to)}` : ""}`,
     c.source ? `source: ${flat(c.source)}` : "",
     c.body ? `\nBody (untrusted):\n  ${quoted(c.body).replace(/\r?\n/g, "\n  ")}` : "",
     c.thread.length ? `\nComments (untrusted):\n${c.thread.map((x: any) => `- ${flat(x.by)} (${age(x.at)}): ${quoted(x.text).replace(/\r?\n/g, "\n    ")}`).join("\n")}` : "",
@@ -763,7 +766,7 @@ async function readText(ctx: ActionCtx, t: string | undefined, project: string, 
 }
 
 async function postText(ctx: ActionCtx, t: string | undefined, project: string, a: any) {
-  const r = await ops.post(ctx, t, { project, board: a.board, type: a.type, title: a.title, body: a.body, source: a.source, about: a.about, plusOne: a.plus_one, isNew: a.is_new });
+  const r = await ops.post(ctx, t, { project, board: a.board, type: a.type, title: a.title, body: a.body, source: a.source, about: a.about, to: a.to, plusOne: a.plus_one, isNew: a.is_new });
   if (r.status === "similar")
     return [
       DATA_NOTE,

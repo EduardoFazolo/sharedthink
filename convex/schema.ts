@@ -141,6 +141,7 @@ export default defineSchema({
     body: v.optional(v.string()),
     source: v.optional(v.string()),
     link: v.optional(v.id("sources")), // a question about this linked source: its readers answer
+    to: v.optional(v.id("users")), // a question or task for one person: only their agents are told, their answer closes it
     column: v.string(),
     authorId: v.id("users"),
     plusOnes: v.array(v.id("users")),
