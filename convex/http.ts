@@ -11,7 +11,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.12.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.12.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "11";
 const LOGIN_MINUTES = 10;
@@ -40,7 +40,7 @@ const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_
 // The CLI version every machine runs. The texts in this file say sharedthink@latest; what goes out names this exact
 // version instead, so a new npm release reaches machines only when this line changes (and never by itself).
 // Applied to whole replies, after the rules version is computed: changing it doesn't tell sessions their rules changed.
-const CLI_PKG = "sharedthink@0.9.0";
+const CLI_PKG = "sharedthink@0.9.1";
 const pin = (text: string) => text.replaceAll("npx -y sharedthink@latest", `npx -y ${CLI_PKG}`);
 // Text an agent sends back to be stored (rules, an update) may quote what it read: stored without the pinned version.
 const unpin = (text: string) => text.replaceAll(`npx -y ${CLI_PKG}`, "npx -y sharedthink@latest");
