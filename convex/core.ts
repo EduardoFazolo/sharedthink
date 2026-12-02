@@ -3,11 +3,15 @@ import { aboutOf, textFiles } from "./about";
 import { ConvexError, v } from "convex/values";
 import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
+
+// Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
+const TEAM_SKILL_REV = "team-1";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
 - Read it (sharedthink_read) before digging into something others may have hit already. Don't re-discover what is here.
 - Post a card (sharedthink_post) only when a board below asks for it. Most sessions post nothing.
+- To ask a teammate something, or hand them something: sharedthink_post to=<their name>. No board has to ask for that.
 - A card: a short title; a body only when details help (steps, a log excerpt, the why); a source (commit, file path, PR or URL).
 - Never post progress updates, one-off fixes, what the code or git history already shows, personal data or secrets.
 - If the brain disagrees with the repo (CLAUDE.md, code, docs), the repo wins: comment on the stale card.`;
@@ -480,6 +484,12 @@ export const projectsOf = internalQuery({
   },
 });
 
+// Everyone in a project (at most 200).
+async function teamOf(ctx: QueryCtx, projectId: Id<"projects">) {
+  const rows = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", projectId)).take(200);
+  return (await Promise.all(rows.map((m) => ctx.db.get(m.userId)))).flatMap((u) => (u ? [u] : []));
+}
+
 // For MCP initialize: never throws, returns null when the caller can't see the project.
 export const rulesForMcp = internalQuery({
   args: { tokenHash: v.string(), project: v.string() },
@@ -508,6 +518,7 @@ export const rulesForMcp = internalQuery({
       boards: boards.map(boardInfo),
       role: m.role,
       skills: skills.map((k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, about: k.about })),
+      team: (await teamOf(ctx, p._id)).filter((u) => u._id !== user._id).map((u) => u.name).slice(0, 40),
       // The owner's update this machine still has to do. A machine that logged in after it was posted starts fresh.
       update: up && me.since < up.at && (row?.done ?? 0) < up.n ? { n: up.n, text: up.text } : null,
       progress,
@@ -1340,10 +1351,16 @@ export const post = internalMutation({
     if (a.to?.trim()) {
       if (type !== "question") fail("bad_request", "to=<person> is only for type=question");
       if (src) fail("bad_request", "to=<person> or about=<source>, not both");
-      toUser = await userByEmail(ctx, a.to.trim());
-      const m = toUser && (await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", toUser!._id)).unique());
-      if (toUser?._id === user._id) fail("bad_request", "to is someone else: a card for yourself needs no to");
-      if (!toUser || !m) fail("not_found", `'${a.to.trim()}' is not in this project: to is a member's email (sharedthink_project action=members lists them)`);
+      // A first name is enough: whoever in the project it names, if it names one person.
+      const want = a.to.trim().toLowerCase();
+      const team = await teamOf(ctx, p._id);
+      const exact = team.filter((u) => u.name.toLowerCase() === want || u.email?.toLowerCase() === want);
+      const near = exact.length ? exact : team.filter((u) => [u.name, u.email ?? ""].some((n) => n.toLowerCase().split("@")[0].startsWith(want)));
+      const others = team.filter((u) => u._id !== user._id).map((u) => u.name).join(", ") || "nobody else yet";
+      if (near.length > 1) fail("bad_request", `to='${a.to.trim()}' fits more than one person (${near.map((u) => u.name).join(", ")}): use the full name`);
+      if (!near.length) fail("not_found", `nobody called '${a.to.trim()}' is in this project. Its people: ${others}`);
+      toUser = near[0];
+      if (toUser._id === user._id) fail("bad_request", `to is someone else: a card for yourself needs no to. The others: ${others}`);
     }
     const w = words(title);
     if (!a.isNew && w.size) {
@@ -1924,7 +1941,7 @@ export const watch = query({
     return {
       update,
       // With the last daemon check in it: a check makes every running daemon sync, which is how it answers.
-      docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n") + (p.ping ? `\n${p.ping}` : "")),
+      docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n") + (p.ping ? `\n${p.ping}` : "") + `\n${TEAM_SKILL_REV}`),
       ask,
       mine,
       items,

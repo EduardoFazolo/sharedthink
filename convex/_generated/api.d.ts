@@ -15,6 +15,7 @@ import type * as crons from "../crons.js";
 import type * as crypto from "../crypto.js";
 import type * as http from "../http.js";
 import type * as qr from "../qr.js";
+import type * as team from "../team.js";
 
 import type {
   ApiFromModules,
@@ -30,6 +31,7 @@ declare const fullApi: ApiFromModules<{
   crypto: typeof crypto;
   http: typeof http;
   qr: typeof qr;
+  team: typeof team;
 }>;
 
 /**
