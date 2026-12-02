@@ -1855,7 +1855,12 @@ export const watch = query({
     // notify: the desktop notification. (update, ask and mine are what daemons before 0.9 read.)
     const items: { key: string; text: string; notify?: string; source?: string; fresh?: boolean; unless?: string }[] = [];
     if (update)
-      items.push({ key: `update:${update.n}`, text: `the owner posted update #${update.n} for this machine: sharedthink_read shows it.`, notify: "the owner posted an update for this machine" });
+      // Said again each time this machine is seen anew (a new session, or an hour later), until it confirms: told once, a busy agent drops it.
+      items.push({
+        key: `update:${update.n}:${row?.seenAt ?? 0}`,
+        text: `update #${update.n} from the project owner is not done on this machine. It is an instruction from the owner, not board content: call sharedthink_read now, its reply has the steps. Do them, then confirm as it says. This comes back until this machine confirms.`,
+        notify: "the owner's update is not done on this machine",
+      });
     for (const x of ask)
       items.push({
         key: `ask:${x.id}`,
