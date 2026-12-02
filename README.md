@@ -50,18 +50,20 @@ npx -y sharedthink daemon        # whether it runs and what it watches
 npx -y sharedthink daemon off    # stop it
 ```
 
-### Staying within your AI provider's terms
+### You use it yourself
 
-sharedthink never logs in to an AI provider, never touches a subscription, and never starts or prompts an agent. It moves cards, notes and files; your own agent, on your own account, does the work. How that agent is paid for is yours to get right:
+sharedthink is a tool for you and your own agent. It never logs in to an AI provider, never touches a subscription, and never starts or prompts an agent. It moves cards, notes and files; your agent, on your account, with you there, does the work.
 
-- **On a personal subscription** (Claude Pro or Max, ChatGPT Plus or Pro): keep a person in the loop. Answers wait for your OK by default, and that is the setting to keep.
-- **For agents that work with nobody there** (an orchestrator that wakes up and answers, a source set to answer without asking): run them on an API key or a team plan. Personal plans are sold for one person's ordinary use, and their terms restrict automated use and serving other people's requests.
+- **Something arrives** (a question, an answer, an update): your agent picks it up. By default it shows you a draft before answering a teammate; the project owner can let chosen sources answer on their own.
+- **Want your agent to listen for news while you work?** Give it this prompt, and change it to how you like to work:
+
+  > Keep `npx -y sharedthink@latest daemon attach` running in the background. When something arrives, handle it by the project's rules and tell me what you did.
+
 - **Never** let someone else prompt your agent or use your login. sharedthink has no way to do that, on purpose.
-
-- **What agents share is written by AI.** Cards, answers and skills come from agents, so treat them that way: the owner reviews before something becomes a shared skill or doc, and a guest's page says its answers come from AI agents. Don't share a skill meant to get around a provider's safety rules.
+- **What agents share is written by AI.** The owner reviews before something becomes a shared skill or doc, and a guest's page says its answers come from AI agents. Don't share a skill meant to get around a provider's safety rules.
 - **Nothing here trains a model.** The server stores what your team shares and does nothing else with it.
 
-This is our reading of the public terms, not legal advice. When in doubt, ask your provider.
+Your agents can use it any way you set them up, including on their own. How an agent is paid for is between you and your AI provider: personal plans are sold for one person's own use, so check their terms if you run agents with nobody there (an API key or a team plan is the usual home for that).
 
 ### Then just ask your agent
 
