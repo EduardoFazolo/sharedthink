@@ -308,14 +308,16 @@ function readSkillDir(dir) {
   return files;
 }
 
-// The only places sync ever writes, whatever the server says: the two skill folders, and .sharedthink/<collection>/.
-// A doc name and a collection are each one plain folder or file name.
-const ALLOWED_DIRS = [".claude/skills", ".agents/skills"];
+// Where sync may write is listed by the server, doc by doc. The CLI keeps no list of folders: it only checks the shape
+// (an agent app's skills folder, .<app>/skills/<name>, or .sharedthink/<collection>/<name>), so a compromised server
+// can't place a file where something runs it (settings, workflows, hooks).
 const DOCS_DIR = ".sharedthink";
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const safeName = (n) => SAFE_NAME.test(n) && !n.includes("..");
 const safeCollection = (c) => /^[a-z][a-z0-9-]{0,29}$/.test(c) && c !== "skills";
-const safeDir = (d) => ALLOWED_DIRS.includes(d) || (d.startsWith(DOCS_DIR + "/") && safeCollection(d.slice(DOCS_DIR.length + 1)));
+const SAFE_TO = /^(\.[a-z0-9][a-z0-9_-]{0,30}\/skills|\.sharedthink\/[a-z][a-z0-9-]{0,29})\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
+const safeTo = (p) => typeof p === "string" && SAFE_TO.test(p) && !p.includes("..") && !p.startsWith(".git/");
+const isDocPath = (p) => p.startsWith(DOCS_DIR + "/");
 
 // A doc that is one file named like the doc is written as that file; anything else as a folder.
 const oneFile = (name, files) => files.length === 1 && files[0].path === name;
@@ -444,122 +446,136 @@ async function syncSkills(slug, { quiet = false } = {}) {
   bindRepo(root);
   const mans = { skills: readManifest(root, slug), docs: readManifest(root, slug, "docs") };
   const sigs = readJson(manifestFile(root, slug, "sigs"), {});
+  const manOf = (key) => (isDocPath(key) ? mans.docs : mans.skills);
   // A synced file someone changed here is kept: their edit isn't lost to a teammate's update or removal.
   const edited = (key, target) => sigs[key] && fs.existsSync(target) && signature(target) !== sigs[key];
-  const manOf = (d) => (ALLOWED_DIRS.includes(d) ? mans.skills : mans.docs);
-  const res = await api("sync", { project: slug, cli: CLI_VERSION });
-  // Every doc with every place it goes: a skill into each skill folder, any other doc into .sharedthink/<collection>/.
-  const wanted = [];
-  for (const k of res.skills ?? []) {
-    if (!safeName(k.name)) console.log(`skipped skill with an unsafe name: ${JSON.stringify(k.name)}`);
-    else wanted.push({ ...k, collection: "skills", dirs: res.dirs.filter((d) => ALLOWED_DIRS.includes(d)) });
-  }
-  for (const k of res.docs ?? []) {
-    if (!safeName(k.name) || !safeCollection(k.collection)) console.log(`skipped doc with an unsafe name: ${JSON.stringify(`${k.collection}/${k.name}`)}`);
-    else wanted.push({ ...k, dirs: [`${DOCS_DIR}/${k.collection}`] });
-  }
-  // Where a skill really sits when its folder is a link (.claude/skills -> brain/skills): git sees that path, so that is hidden too.
-  const hidden = (key) => {
-    const out = [`${key}/`];
-    try {
-      const rel = path.relative(realOf(root), path.join(realOf(path.join(root, path.dirname(key))), path.basename(key))).split(path.sep).join("/");
-      if (rel && rel !== key && !rel.startsWith("..")) out.push(`${rel}/`);
-    } catch {}
-    return out;
-  };
-  const toHide = new Set();
-  if (wanted.some((k) => k.collection !== "skills")) toHide.add(`${DOCS_DIR}/`);
   const save = () => {
     writeJson(manifestFile(root, slug), mans.skills);
     if (Object.keys(mans.docs).length || fs.existsSync(manifestFile(root, slug, "docs"))) writeJson(manifestFile(root, slug, "docs"), mans.docs);
     writeJson(manifestFile(root, slug, "sigs"), sigs);
   };
-  const done = [];
-  const own = []; // names the repo already uses for its own files: never touched
-  const notes = []; // what wasn't written and why: printed last, so it is still there when someone reads only the end
-  const keep = new Set();
-  // Two skill folders can be one folder (.agents/skills linked to .claude/skills): write it once.
-  const realDir = (d) => {
+  const res = await api("sync", { project: slug, cli: CLI_VERSION });
+  // A repo rooted at the home folder: its .sharedthink is this CLI's own folder (logins, the daemon's code), never a place for docs.
+  const docsAreHome = (() => {
     try {
-      return realOf(path.join(root, d));
+      return realOf(path.join(root, DOCS_DIR)) === realOf(HOME);
     } catch {
-      return null; // not there yet: its own folder
+      return false;
+    }
+  })();
+  // Every doc with every place the server says it goes.
+  const wanted = [];
+  const notes = []; // what wasn't written and why: printed last, so it is still there when someone reads only the end
+  for (const k of [...(res.skills ?? []), ...(res.docs ?? [])]) {
+    // A server from before `to` says the folders once for all skills (dirs) and the docs folder (docsDir).
+    const listed = Array.isArray(k.to) ? k.to : (res.skills ?? []).includes(k) ? (res.dirs ?? []).map((d) => `${d}/${k.name}`) : [`${res.docsDir ?? DOCS_DIR}/${k.collection}/${k.name}`];
+    const to = listed.filter(safeTo).filter((p) => !(isDocPath(p) && docsAreHome));
+    for (const bad of listed.filter((p) => !to.includes(p))) notes.push(`NOT INSTALLED ${JSON.stringify(bad)}: not a place sync writes to`);
+    if (to.length) wanted.push({ ...k, to });
+  }
+  // Where a path really sits when a folder on the way is a link (.claude/skills -> brain/skills).
+  const realPath = (key) => {
+    try {
+      return path.join(realOf(path.join(root, path.dirname(key))), path.basename(key));
+    } catch {
+      return null; // the folder isn't there yet
     }
   };
-  const sameAs = (d) => ALLOWED_DIRS.slice(0, Math.max(0, ALLOWED_DIRS.indexOf(d))).find((o) => realDir(o) && realDir(o) === realDir(d));
-  // What was recorded under the second name of one folder is carried to the first, the only one sync writes through.
-  for (const key of Object.keys(mans.skills)) {
-    const [d, n] = [key.slice(0, key.lastIndexOf("/")), key.slice(key.lastIndexOf("/") + 1)];
-    const first = ALLOWED_DIRS.includes(d) && sameAs(d);
-    // Only when what is there is still what sync wrote: otherwise it may be the repo's own skill with that name.
-    if (!first || `${first}/${n}` in mans.skills || !sigs[key] || signature(path.join(root, key)) !== sigs[key]) continue;
-    mans.skills[`${first}/${n}`] = mans.skills[key];
-    sigs[`${first}/${n}`] = sigs[key];
-  }
+  // git sees the real path, so that is hidden too.
+  const hidden = (key) => {
+    const out = [`${key}/`];
+    try {
+      const rel = path.relative(realOf(root), realPath(key)).split(path.sep).join("/");
+      if (rel && rel !== key && !rel.startsWith("..")) out.push(`${rel}/`);
+    } catch {}
+    return out;
+  };
+  const toHide = new Set();
+  if (wanted.some((k) => k.to.some(isDocPath))) toHide.add(`${DOCS_DIR}/`);
+  const done = [];
+  const said = new Set(); // the server's note for what was written, once each
+  const own = []; // names the repo already uses for its own files: never touched
+  const keep = new Set();
   for (const k of wanted) {
     let files;
-    for (const d of k.dirs) {
-      const key = `${d}/${k.name}`;
+    const reals = new Map(); // real path -> the first listed path that reaches it: two folders that are one are written once
+    for (const key of k.to) {
       keep.add(key);
-      if (sameAs(d)) continue;
-      const target = path.join(root, d, k.name);
+      const man = manOf(key);
+      const target = path.join(root, key);
+      const real = realPath(key);
+      const first = real && reals.get(real);
+      if (first) {
+        // Recorded under this name by an earlier sync or add: carried to the name sync writes through, if it is still what was written.
+        if (key in man && !(first.key in man) && sigs[key] && signature(target) === sigs[key]) first.adopt(man[key], sigs[key]);
+        continue;
+      }
       const exists = fs.existsSync(target);
-      const man = manOf(d);
-      if (exists && man[key] === k.hash) {
-        if (k.collection === "skills") for (const h of hidden(key)) toHide.add(h);
-        continue;
-      }
-      if (exists && !(key in man)) {
-        own.push(key);
-        continue;
-      }
-      const problem = linkProblem(root, target);
-      if (problem) {
-        notes.push(`NOT INSTALLED ${key}: ${problem}`);
-        continue;
-      }
-      if (edited(key, target)) {
-        notes.push(`kept ${key}: changed here since the last sync, so the new version wasn't written. Share your change with 'add', or delete it and sync again.`);
-        continue;
-      }
-      files ??= (await api("skill/get", { project: slug, name: k.name, collection: k.collection })).files;
-      writeDoc(target, k.name, files);
-      man[key] = k.hash;
-      sigs[key] = signature(target);
-      save(); // now, not at the end: if a later download fails, the next sync still knows this one is ours
-      if (k.collection === "skills") for (const h of hidden(key)) toHide.add(h);
-      done.push(`${exists ? "updated" : "installed"} ${key}${k.by ? ` (by ${k.by})` : ""}`);
+      const write = async () => {
+        const problem = linkProblem(root, target);
+        if (problem) return notes.push(`NOT INSTALLED ${key}: ${problem}`);
+        if (edited(key, target))
+          return notes.push(`kept ${key}: changed here since the last sync, so the new version wasn't written. Share your change with 'add', or delete it and sync again.`);
+        files ??= (await api("skill/get", { project: slug, name: k.name, collection: k.collection })).files;
+        writeDoc(target, k.name, files);
+        man[key] = k.hash;
+        sigs[key] = signature(target);
+        save(); // now, not at the end: if a later download fails, the next sync still knows this one is ours
+        if (!isDocPath(key)) for (const h of hidden(key)) toHide.add(h);
+        if (k.note) said.add(String(k.note).replace(/\s+/g, " ").slice(0, 300));
+        done.push(`${exists ? "updated" : "installed"} ${key}${k.by ? ` (by ${k.by})` : ""}`);
+      };
+      // Decided after the other names of this folder were looked at (one of them may hold the record).
+      const entry = { key, adopted: false, adopt: (hash, sig) => ((man[key] = hash), (sigs[key] = sig), (entry.adopted = true)) };
+      if (real) reals.set(real, entry);
+      entry.run = async () => {
+        if (exists && man[key] === k.hash) {
+          if (!isDocPath(key)) for (const h of hidden(key)) toHide.add(h);
+          return;
+        }
+        if (exists && !(key in man)) return own.push(key);
+        await write();
+      };
+      (k.runs ??= []).push(entry);
     }
+    for (const e of k.runs ?? []) await e.run();
   }
   if (toHide.size) hideFromGit(root, [...toHide]);
+  // What the project no longer has is removed, once per real folder, unless it was changed here.
   const toUnhide = [];
+  const gone = new Map();
   for (const man of [mans.skills, mans.docs])
     for (const key of Object.keys(man)) {
-      const [d, n] = [key.slice(0, key.lastIndexOf("/")), key.slice(key.lastIndexOf("/") + 1)];
-      if (!safeDir(d) || !safeName(n) || manOf(d) !== man) {
+      if (!safeTo(key) || manOf(key) !== man) {
         delete man[key];
         continue;
       }
       if (keep.has(key)) continue;
-      const target = path.join(root, key);
-      if (ALLOWED_DIRS.includes(d) && sameAs(d)) {
-        // the same folder under its second name: the first name removes it
-      } else if (linkProblem(root, target) || edited(key, target)) {
-        console.log(`kept ${key}: removed from the project, but it was changed here (or leads outside the repo). Delete it yourself if you don't need it.`);
-      } else {
-        if (ALLOWED_DIRS.includes(d)) toUnhide.push(...hidden(key));
-        fs.rmSync(target, { recursive: true, force: true });
-        done.push(`removed ${key}`);
-      }
-      delete man[key];
+      const at = realPath(key) ?? path.join(root, key);
+      gone.set(at, [...(gone.get(at) ?? []), key]);
+    }
+  for (const keys of gone.values()) {
+    const target = path.join(root, keys[0]);
+    if (!fs.existsSync(target)) {
+      // already gone
+    } else if (linkProblem(root, target) || keys.every((key) => edited(key, target))) {
+      notes.push(`kept ${keys[0]}: removed from the project, but it was changed here (or leads outside the repo). Delete it yourself if you don't need it.`);
+    } else {
+      if (!isDocPath(keys[0])) toUnhide.push(...hidden(keys[0]));
+      fs.rmSync(target, { recursive: true, force: true });
+      done.push(`removed ${keys[0]}`);
+    }
+    for (const key of keys) {
+      delete manOf(key)[key];
       delete sigs[key];
     }
+  }
   if (toUnhide.length) unhideFromGit(root, toUnhide);
   save();
   if (own.length && !quiet) console.log(`left alone, the repo has its own with that name: ${own.join(", ")}`);
   for (const l of done) console.log(l);
-  if (done.some((l) => ALLOWED_DIRS.some((d) => l.includes(` ${d}/`)))) console.log("new or updated skills load in the next session.");
-  else if (!done.length && !notes.length && !quiet) console.log(`up to date (${wanted.length})`);
+  for (const l of said) console.log(l);
+  if (!done.length && !notes.length && !quiet) console.log(`up to date (${wanted.length})`);
   for (const l of notes) console.log(l);
 }
 
@@ -586,7 +602,7 @@ async function addDoc(slug, arg, flags) {
   bindRepo(root);
   const mf = manifestFile(root, slug, collection === "skills" ? "skills" : "docs");
   const man = readManifest(root, slug, collection === "skills" ? "skills" : "docs");
-  // Every name it has there: with linked skill folders, one folder is reached by more than one path.
+  // Every place the server lists for it that is this very folder (linked skill folders reach one folder by two paths).
   const real = (p) => {
     try {
       return realOf(p);
@@ -594,8 +610,15 @@ async function addDoc(slug, arg, flags) {
       return null;
     }
   };
-  for (const rel of collection === "skills" ? ALLOWED_DIRS : [`${DOCS_DIR}/${collection}`])
-    if (real(path.resolve(root, rel, name)) === real(src)) man[`${rel}/${name}`] = r.hash;
+  // The signature goes with it: a later edit here is then kept, not overwritten by a teammate's update.
+  const sigFile = manifestFile(root, slug, "sigs");
+  const sigs = readJson(sigFile, {});
+  for (const key of (r.to ?? []).filter(safeTo))
+    if (real(path.resolve(root, key)) === real(src)) {
+      man[key] = r.hash;
+      sigs[key] = signature(src);
+    }
+  writeJson(sigFile, sigs);
   writeJson(mf, man);
   await syncSkills(slug, { quiet: true });
 }
@@ -628,8 +651,10 @@ const duration = (v) => {
   const m = /^(\d+)\s*(s|m|h)?$/.exec(String(v));
   return m ? Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2] ?? "m"] : die("--timeout like 90s, 30m or 2h");
 };
-// A card's title is a teammate's text on its way into an agent's context: one line, no quotes, nothing that looks like ours.
-const plain = (t) => String(t ?? "").replace(/[\p{Cc}\p{Zl}\p{Zp}"`\xab\xbb]/gu, " ").replace(/\[\s*sharedthink/gi, "(sharedthink").replace(/\s+/g, " ").trim().slice(0, 140);
+// What the server sends for an agent to read: kept to one line of a bounded length, whatever arrives.
+const short = (t, max) => String(t ?? "").replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
+// The command to run this same CLI again, as agents are told it.
+const NPX = `npx -y sharedthink@${CLI_VERSION ?? "latest"}`;
 
 // An agent running `daemon attach` takes everything for its project on this machine, so the hooks of other sessions
 // stay quiet. It still counts for two minutes after the command exits: the agent is handling what arrived and attaches again.
@@ -761,9 +786,16 @@ async function daemonRun() {
   const onChange = (w, v) => {
     if (!v) return log(`${w.slug}: this login can't open the project (left it, or logged out)`);
     const key = `${w.server} ${w.slug}`;
-    const first = !state[key];
-    const st = (state[key] ??= { docs: "", update: 0, told: {}, mine: {} });
-    st.told ??= {};
+    const st = (state[key] ??= { docs: "", seen: {} });
+    if (!st.seen) {
+      // State written by a CLI before 0.9: what it already handed over stays handed over.
+      st.seen = Object.fromEntries(Object.entries(st.told ?? {}).map(([id, at]) => [`ask:${id}`, at]));
+      if (st.update) st.seen[`update:${st.update}`] = Date.now();
+      for (const [id, n] of Object.entries(st.mine ?? {})) if (n > 0) st.seen[`answer:${id}:${n}`] = Date.now();
+      st.looked = true;
+      for (const k of ["told", "mine", "update"]) delete st[k];
+    }
+    const first = !st.looked;
     if (v.docs !== st.docs) {
       let ok = true;
       for (const root of w.roots) {
@@ -773,35 +805,25 @@ async function daemonRun() {
       }
       if (ok) st.docs = v.docs; // a failed sync is tried again on the next change
     }
-    const items = [];
-    if (v.update && v.update.n > st.update) {
-      st.update = v.update.n;
-      items.push({ key: `update:${v.update.n}`, text: `the owner posted update #${v.update.n} for this machine: sharedthink_read shows it.` });
-    }
-    // A question this person asked from another of their machines: only a machine that has the source here takes it.
+    // The server lists everything this machine's agents should be told, ready to read (see watch in convex/core.ts).
+    // Here each one is handed over once, and what is no longer listed leaves the inbox. Nothing is composed here.
+    if (!Array.isArray(v.items)) return log(`${w.slug}: this server is older than this CLI: nothing is handed to agents until it is updated`);
     const here = readJson(SOURCES)?.[w.server]?.[w.slug] ?? {};
-    const ask = v.ask.filter((x) => !x.own || (x.about in here && !(here[DECLINED] ?? []).includes(x.about)));
-    const fresh = ask.filter((x) => !st.told[x.id]);
-    for (const x of fresh) {
-      st.told[x.id] = Date.now();
-      items.push({
-        key: `ask:${x.id}`,
-        text:
-          `a question waits for this machine's answer (card ${x.id}${x.about ? `, about ${plain(x.about)}` : ""}): «${plain(x.title)}». Read it with sharedthink_read id=${x.id}.` +
-          (x.auto ? "" : " Show your human the draft before you send it."),
-      });
+    const has = (name) => name in here && !(here[DECLINED] ?? []).includes(name);
+    const list = v.items.filter((x) => typeof x?.key === "string" && typeof x.text === "string" && (!x.source || has(x.source)));
+    const items = [];
+    for (const x of list) {
+      if (st.seen[x.key]) continue;
+      st.seen[x.key] = Date.now();
+      // fresh: only news counts, not what was already there the first time this machine looked. unless: not when that key was handed over here.
+      if ((first && x.fresh) || (x.unless && st.seen[x.unless])) continue;
+      items.push({ key: x.key, text: short(x.text, 600), ...(x.notify ? { notify: short(x.notify, 200) } : {}) });
     }
-    for (const id of Object.keys(st.told)) if (st.told[id] < Date.now() - 14 * 86400_000) delete st.told[id];
-    for (const x of v.mine) {
-      if (!first && x.comments > (st.mine[x.id] ?? 0) && !st.told[x.id]) // told: this machine was the one asked, so the answer is its own
-        items.push({ key: `answer:${x.id}:${x.comments}`, text: `your question got an answer (card ${x.id}): «${plain(x.title)}». Read it with sharedthink_read id=${x.id}.` });
-      st.mine[x.id] = x.comments;
-    }
-    for (const id of Object.keys(st.mine)) if (!v.mine.some((x) => x.id === id)) delete st.mine[id];
-    // Questions someone else answered meanwhile leave the inbox; new items go in.
-    inboxChange(w.server, w.slug, (have) => [...have.filter((x) => !x.key.startsWith("ask:") || ask.some((y) => `ask:${y.id}` === x.key)), ...items.filter((x) => !have.some((y) => y.key === x.key))]);
-    if (fresh.length || items.some((x) => x.key.startsWith("update:")))
-      notify("sharedthink", `${w.slug}: ${fresh.length ? (fresh.length === 1 ? `a question waits for you: ${plain(fresh[0].title)}` : `${fresh.length} questions wait for you`) : "the owner posted an update for this machine"}`);
+    for (const k of Object.keys(st.seen)) if (st.seen[k] < Date.now() - 14 * 86400_000 && !list.some((x) => x.key === k)) delete st.seen[k];
+    st.looked = true;
+    inboxChange(w.server, w.slug, (have) => [...have.filter((x) => list.some((y) => y.key === x.key)), ...items.filter((x) => !have.some((y) => y.key === x.key)).map(({ key, text }) => ({ key, text }))]);
+    const loud = items.filter((x) => x.notify);
+    if (loud.length) notify("sharedthink", `${w.slug}: ${loud.length === 1 ? loud[0].notify : `${loud.length} things arrived for you`}`);
     for (const x of items) log(`${w.slug}: ${x.key}`);
     writeAtomic(DAEMON_STATE, state);
   };
@@ -954,7 +976,7 @@ async function attachRun(flags) {
     fs.closeSync(out);
   }
   const end = flags.timeout ? Date.now() + duration(flags.timeout) : Infinity;
-  const again = "run 'npx -y sharedthink@latest daemon attach' in the background again to keep receiving.";
+  const again = `run '${NPX} daemon attach' in the background again to keep receiving.`;
   for (let i = 0; ; i++) {
     if (i % 4 === 0) writeAtomic(attachFile(server, slug), { at: Date.now() });
     const items = inboxTake(server, slug);
@@ -1088,10 +1110,7 @@ const commands = {
       // Already answered or closed before the wait began: say so right away.
       if (before === undefined && v.live && !v.comments) return (before = 0);
       if (before !== undefined && v.comments <= before && v.live) return;
-      const c = (await api("read", { project: slug, id })).cards?.[0];
-      const fresh = (c?.thread ?? []).slice(before ?? 0);
-      const what = [v.live ? "" : `is closed (${v.column})`, fresh.length ? `got ${fresh.length === 1 ? "an answer" : `${fresh.length} comments`}:` : ""].filter(Boolean).join(" and ");
-      done(0, [`card ${id} ("${plain(c?.title)}") ${what}`, ...fresh.map((x) => `- ${x.by}: ${x.text}`)].join("\n"));
+      done(0, (await api("wait", { project: slug, id, before: before ?? 0, closed: !v.live })).text);
     }, (e) => done(1, e.message));
   },
 
@@ -1237,60 +1256,6 @@ const commands = {
     console.log(`logged out of ${url}. Also remove the MCP entry in linked repos if needed: claude mcp remove --scope local sharedthink`);
   },
 
-  // Show your account, handle, orgs, and projects.
-  async whoami() {
-    const r = await api("whoami", {});
-    console.log(`${r.email}${r.handle ? ` (@${r.handle})` : ""}`);
-    if (r.orgs.length) console.log(`orgs: ${r.orgs.map((o) => `${o.slug} (${o.role})`).join(", ")}`);
-    if (r.projects.length) console.log(`projects:\n${r.projects.map((p) => `  ${p.role.padEnd(10)} ${p.slug}`).join("\n")}`);
-    else console.log("projects: none yet");
-  },
-
-  // List projects your account belongs to.
-  async projects() {
-    const r = await api("whoami", {});
-    if (!r.projects.length) return console.log("no projects yet");
-    for (const p of r.projects) console.log(`${p.role.padEnd(10)} ${p.slug}`);
-  },
-
-  // Claim or change your personal handle (<handle>/<project>).
-  async handle({ pos }) {
-    if (!pos[0]) die("usage: sharedthink handle <name>");
-    const r = await api("handle/set", { handle: pos[0] });
-    console.log(`handle set to @${r.handle} (your personal projects: ${r.handle}/<name>)`);
-  },
-
-  // Manage organizations: create, list, info, add, rm.
-  async org({ pos, flags }) {
-    const [sub, org, email] = pos;
-    if (sub === "list" || !sub) {
-      const r = await api("whoami", {});
-      if (!r.orgs.length) return console.log("no orgs yet (create one: sharedthink org create <name>)");
-      for (const o of r.orgs) console.log(`${o.role.padEnd(8)} ${o.slug}`);
-      return;
-    }
-    if (sub === "create" && org) {
-      const r = await api("org/create", { org });
-      return console.log(`created org '${r.org}' (you are ${r.role}). Create projects under it with 'sharedthink init ${r.org}/<name>'.`);
-    }
-    if (sub === "info" && org) {
-      const r = await api("org/info", { org });
-      console.log(`org: ${r.org}`);
-      console.log(`members:\n${r.members.map((m) => `  ${m.role.padEnd(8)} ${m.email}${m.handle ? ` (@${m.handle})` : ""}`).join("\n")}`);
-      console.log(r.projects.length ? `projects:\n${r.projects.map((p) => `  ${p}`).join("\n")}` : "projects: none");
-      return;
-    }
-    if (sub === "add" && org && email) {
-      const r = await api("org/add", { org, email, role: flags.owner ? "owner" : "member" });
-      return console.log(`${r.status} ${r.email} in org '${r.org}' as ${r.role}`);
-    }
-    if ((sub === "rm" || sub === "remove") && org && email) {
-      const r = await api("org/rm", { org, email });
-      return console.log(`removed ${r.removed} from org '${r.org}'`);
-    }
-    die("usage: sharedthink org <list | create <org> | info <org> | add <org> <email> [--owner] | rm <org> <email>>");
-  },
-
   // Replace this machine's token on the server (the old token stops working immediately).
   async rotate({ flags }) {
     if (process.env.SHAREDTHINK_TOKEN)
@@ -1320,7 +1285,7 @@ const commands = {
     const { id, key } = dropKeys(code);
     const r = await api("drop/open", { id });
     console.log(
-      `waiting for a file (15 minutes). On the sending machine run:\n\n  npx -y sharedthink@latest send-securely <file> --code <code>\n\n` +
+      `waiting for a file (15 minutes). On the sending machine run:\n\n  ${NPX} send-securely <file> --code <code>\n\n` +
         `with this code (it works once, for 15 minutes; without it nothing can be sent or read):\n\n  ${code}\n`,
     );
     while (Date.now() < r.expiresAt) {
@@ -1346,7 +1311,6 @@ const commands = {
     const src = path.resolve(pos[0]);
     if (!fs.existsSync(src) || !fs.statSync(src).isFile()) die(`${src} is not a file`);
     const data = fs.readFileSync(src);
-    if (data.length > 512 * 1024) die(`file too large (${data.length} bytes; 512 KB at most)`);
     needToken();
     const code = String(typeof flags.code === "string" ? flags.code : pos[1] ?? "").trim();
     if (!code) die(`${usage}\nNo code yet: ask your human for it (the receiving machine shows it after 'receive-securely'), then run this again with --code.`);
@@ -1431,15 +1395,10 @@ Move a secret file (a .env) between machines:
   receive-securely [path] [--force]     on the machine that gets the file: shows a one-time code and waits
   send-securely <file> --code <code>    on the machine that has the file: encrypts it and sends it there
 
-Your account:
-  whoami                                your account, handle, orgs and projects
-  projects                              the projects you belong to
-  handle <name>                         claim or change your handle (your projects are <handle>/<project>)
-  org <list|create|info|add|rm>         organizations (their projects are <org>/<project>)
-
 Everything else, without waiting for a new CLI:
   api                                   what the server's API offers (the dashboard and the agent tools use the same one)
-  api <operation> ['<json>']            call it with this machine's login, e.g. sharedthink api members
+  api <operation> ['<json>']            call it with this machine's login, e.g. sharedthink api whoami (your account,
+                                        orgs and projects) or sharedthink api members
                                         (inside a linked repo the project is filled in for you)
 
 This machine:

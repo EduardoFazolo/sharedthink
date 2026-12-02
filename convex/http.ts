@@ -11,11 +11,14 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.10.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.11.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "10";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
+const SKILL_NOTE = "new or updated skills load in the next session.";
+const placeOf = (collection: string, name: string) =>
+  collection === "skills" ? { to: SKILL_DIRS.map((d) => `${d}/${name}`), note: SKILL_NOTE } : { to: [`.sharedthink/${collection}/${name}`] };
 const DOCS_DIR = ".sharedthink"; // every other collection: .sharedthink/<collection>/<name>
 // How someone new logs in to this server. The CLI has no built-in server: the address comes from here.
 // The website people log in from and see their dashboard on (https://...). Not set: this server has none.
@@ -34,8 +37,16 @@ function sinceTime(v: unknown): number | undefined {
 
 const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, rate_limited: 429 };
 
+// The CLI version every machine runs. The texts in this file say sharedthink@latest; what goes out names this exact
+// version instead, so a new npm release reaches machines only when this line changes (and never by itself).
+// Applied to whole replies, after the rules version is computed: changing it doesn't tell sessions their rules changed.
+const CLI_PKG = "sharedthink@0.8.3";
+const pin = (text: string) => text.replaceAll("npx -y sharedthink@latest", `npx -y ${CLI_PKG}`);
+// Text an agent sends back to be stored (rules, an update) may quote what it read: stored without the pinned version.
+const unpin = (text: string) => text.replaceAll(`npx -y ${CLI_PKG}`, "npx -y sharedthink@latest");
+
 function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  return new Response(pin(JSON.stringify(body)), { status, headers: { "Content-Type": "application/json" } });
 }
 
 function errorInfo(e: unknown): { code: string; message: string } {
@@ -178,7 +189,7 @@ const ops: Record<string, Op> = {
   },
 
   rules: async (ctx, t, b) => {
-    if (typeof b.set === "string") return ctx.runMutation(internal.core.setRules, { tokenHash: need(t), project: String(b.project), rules: b.set });
+    if (typeof b.set === "string") return ctx.runMutation(internal.core.setRules, { tokenHash: need(t), project: String(b.project), rules: unpin(b.set) });
     await ctx.runMutation(internal.core.acceptInvite, { tokenHash: need(t), project: String(b.project) });
     return ctx.runQuery(internal.core.getRules, { tokenHash: need(t), project: String(b.project) });
   },
@@ -246,12 +257,26 @@ const ops: Record<string, Op> = {
   sync: async (ctx, t, b) => {
     const all = await ctx.runQuery(internal.core.listSkills, { tokenHash: need(t), project: String(b.project) });
     await ctx.runMutation(internal.core.machineSeen, { tokenHash: need(t), project: String(b.project), synced: true, cli: typeof b.cli === "string" ? b.cli : undefined });
+    // `to`: every place the doc is written, in order (the CLI writes what the server lists; it keeps no list of its own).
+    // `note`: printed once after a sync that wrote the doc. `dirs` and `docsDir` are what CLIs before 0.9 read.
+    const placed = all.map((k: any) => ({ ...k, ...placeOf(k.collection, k.name) }));
     return {
       dirs: SKILL_DIRS,
-      skills: all.filter((k: any) => k.collection === "skills"),
+      skills: placed.filter((k: any) => k.collection === "skills"),
       docsDir: DOCS_DIR,
-      docs: all.filter((k: any) => k.collection !== "skills"),
+      docs: placed.filter((k: any) => k.collection !== "skills"),
     };
+  },
+
+  // What `sharedthink wait` prints when a card got an answer or closed. before: how many comments it had when the wait began.
+  wait: async (ctx, t, b) => {
+    const r: any = await ops.read(ctx, t, { project: b.project, id: b.id });
+    const c = r.cards?.[0];
+    if (!c) throw new ConvexError({ code: "not_found", message: `no card ${b.id}` });
+    const fresh = (c.thread ?? []).slice(Math.max(0, Number(b.before) || 0));
+    const closed = !!b.closed; // the caller's live connection says so
+    const what = [closed ? `is closed (${c.column})` : "", fresh.length ? `got ${fresh.length === 1 ? "an answer" : `${fresh.length} comments`}:` : ""].filter(Boolean).join(" and ");
+    return { text: [`card ${c.id} («${flat(c.title).slice(0, 140)}») ${what}`, ...fresh.map((x: any) => `- ${flat(x.by)}: ${quoted(x.text)}`)].join("\n") };
   },
 
   // body.files: [{ path, data (base64), exec? }]. Stored as one bundle; the hash says which version a machine has.
@@ -289,7 +314,7 @@ const ops: Record<string, Op> = {
     }
     const storageId = await ctx.storage.store(new Blob([bundle], { type: "application/json" }));
     try {
-      return await ctx.runMutation(internal.core.putSkill, {
+      const r = await ctx.runMutation(internal.core.putSkill, {
         tokenHash: need(t),
         project: String(b.project),
         name: String(b.name ?? ""),
@@ -298,6 +323,7 @@ const ops: Record<string, Op> = {
         storageId,
         about: aboutOf(textFiles(clean)),
       });
+      return { ...r, to: placeOf(r.collection, r.name).to };
     } catch (e) {
       await ctx.storage.delete(storageId); // refused: don't keep a file nobody can see
       throw e;
@@ -341,7 +367,7 @@ const ops: Record<string, Op> = {
     }),
 
   machines: (ctx, t, b) => ctx.runQuery(internal.core.listMachines, { tokenHash: need(t), project: String(b.project) }),
-  "update/set": (ctx, t, b) => ctx.runMutation(internal.core.setUpdate, { tokenHash: need(t), project: String(b.project), text: String(b.text ?? "") }),
+  "update/set": (ctx, t, b) => ctx.runMutation(internal.core.setUpdate, { tokenHash: need(t), project: String(b.project), text: unpin(String(b.text ?? "")) }),
   "update/close": (ctx, t, b) => ctx.runMutation(internal.core.closeUpdate, { tokenHash: need(t), project: String(b.project) }),
   "update/done": (ctx, t, b) =>
     ctx.runMutation(internal.core.updateDone, { tokenHash: need(t), project: String(b.project), name: b.name ? String(b.name) : undefined }),
@@ -414,7 +440,8 @@ const API_DOCS: [string, string, string][] = [
   ["skill/get", "project, name, collection?", "one doc: its files, each { path, data (base64) }"],
   ["skill/put", "project, name, collection?, files", "share or update a doc or skill (owner or maintainer)"],
   ["skill/rm", "project, name, collection?", "remove one (owner or maintainer)"],
-  ["sync", "project", "what a machine should have on disk: the skills and docs with their hashes"],
+  ["sync", "project", "what a machine should have on disk: the skills and docs with their hashes, and where each is written (to)"],
+  ["wait", "project, id, before?, closed?", "the text for a card that got an answer or closed (what `sharedthink wait` prints)"],
   ["links", "project", "the sources (repos and folders only some people can open) and who has each"],
   ["link", "project, name, kind, location?, about?, auto?", "add or change a source (owner or maintainer). kind: repo | folder"],
   ["unlink", "project, name", "remove a source and the questions about it (owner or maintainer)"],
@@ -454,7 +481,7 @@ function apiDocs() {
 http.route({
   path: "/api",
   method: "GET",
-  handler: httpAction(async () => new Response(apiDocs(), { headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" } })),
+  handler: httpAction(async () => new Response(pin(apiDocs()), { headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" } })),
 });
 // Where the live connection goes (the CLI's daemon and `wait` subscribe there instead of polling).
 http.route({
@@ -1107,7 +1134,7 @@ http.route({
 
 async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
   const reply = (result: unknown, headers: Record<string, string> = {}) =>
-    new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }), { headers: { "Content-Type": "application/json", ...headers } });
+    new Response(pin(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })), { headers: { "Content-Type": "application/json", ...headers } });
   const rpcError = (code: number, message: string) => json({ jsonrpc: "2.0", id: msg.id, error: { code, message } });
   const asked = new URL(req.url).searchParams.get("project") ?? "";
   const t = await optionalTokenHash(req);

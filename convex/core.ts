@@ -1813,6 +1813,9 @@ async function watcher(ctx: QueryCtx, token: string, project: string) {
 // - ask: open questions from the last week that nobody answered yet and this person can answer: about a source they
 //   have, or (for the owner) about no source
 // - mine: this person's questions from the last week (open, or closed by their answer) and how many comments each has
+// A teammate's text on its way into an agent's context: one line, no quotes, nothing that looks like ours.
+const noticeText = (t: string) => t.replace(/[\p{Cc}\p{Zl}\p{Zp}"`\xab\xbb]/gu, " ").replace(/\[\s*sharedthink/gi, "(sharedthink").replace(/\s+/g, " ").trim().slice(0, 140);
+
 export const watch = query({
   args: { token: v.string(), project: v.string() },
   handler: async (ctx, { token, project }) => {
@@ -1845,11 +1848,37 @@ export const watch = query({
       .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it
       .filter((c) => !c.link || (sources.has(c.link) && seesSource(sources.get(c.link)!, user._id))) // not one about a source since hidden from them
       .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0 }));
+    const update = up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null;
+    // items: everything this machine's agents should be told, ready to hand over. The daemon composes nothing: it hands
+    // each key over once and drops from its inbox what is no longer listed. source: only a machine that has that source.
+    // fresh: not if it was already there the first time this machine looked. unless: not if that key was handed over here.
+    // notify: the desktop notification. (update, ask and mine are what daemons before 0.9 read.)
+    const items: { key: string; text: string; notify?: string; source?: string; fresh?: boolean; unless?: string }[] = [];
+    if (update)
+      items.push({ key: `update:${update.n}`, text: `the owner posted update #${update.n} for this machine: sharedthink_read shows it.`, notify: "the owner posted an update for this machine" });
+    for (const x of ask)
+      items.push({
+        key: `ask:${x.id}`,
+        text:
+          `a question waits for this machine's answer (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.` +
+          (x.auto ? "" : " Show your human the draft before you send it."),
+        notify: `a question waits for you: ${noticeText(x.title)}`,
+        ...(x.own && x.about ? { source: x.about } : {}),
+      });
+    for (const x of mine)
+      if (x.comments > 0)
+        items.push({
+          key: `answer:${x.id}:${x.comments}`,
+          text: `your question got an answer (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.`,
+          fresh: true,
+          unless: `ask:${x.id}`,
+        });
     return {
-      update: up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null,
+      update,
       docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n")),
       ask,
       mine,
+      items,
     };
   },
 });

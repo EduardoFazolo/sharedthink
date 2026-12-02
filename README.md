@@ -158,7 +158,7 @@ Technical reference for AI agents interacting with `sharedthink` and developers 
 
 ### CLI reference
 
-The CLI only does what touches the local machine. Everything else goes through MCP.
+The CLI only does what touches the local machine. Everything else goes through MCP. The server decides where each shared doc is written and what agents are told; the CLI only checks that a path is an agent app's skills folder (`.<app>/skills/<name>`) or `.sharedthink/<collection>/<name>`. The server's instructions name the exact CLI version to run, so a new release reaches a machine only when its server says so.
 
 - **`login`** asks for a Google email and shows the same confirmation code in the terminal and the browser (`--no-browser` prints the link). The same Google account on every machine is the same `sharedthink` account. The server URL is saved after the first login.
 - **`init <project>`** creates `<handle>/<project>` if it doesn't exist, writes `.sharedthink.json` (safe to commit), and registers the `sharedthink` MCP server in **local scope**, so the token stays outside the repo.
@@ -168,7 +168,7 @@ The CLI only does what touches the local machine. Everything else goes through M
 - **`daemon`** shows whether the daemon runs and what it watches. `daemon on | off` installs or removes it (a launch agent on macOS, a systemd user service on Linux; `daemon run` keeps it in the foreground anywhere). It watches every repo this machine ran `init` in, syncs their shared docs when they change, and puts what arrives (a question this machine can answer, an answer to yours, the owner's update) in `~/.sharedthink/inbox/` for a running agent to take. It never starts an agent. It runs from its own copy of the CLI in `~/.sharedthink/daemon/` (a newer CLI's `sync` updates it) and logs to `~/.sharedthink/daemon.log`. `SHAREDTHINK_NO_DAEMON=1` or a custom `SHAREDTHINK_HOME` keeps `init` from starting it.
 - **Getting what arrived.** In Claude Code a hook does it: the daemon adds it to each watched repo's `.claude/settings.local.json`, and it adds what arrived to the session at the next prompt or tool call (nothing arrived: nothing added). Any agent can instead run **`daemon attach`** in the background: it exits the moment something arrives and prints it, which wakes an idle agent. Handle it, then run it again. It works in a session that is already open (no restart) and on any system: when no daemon is running, as on Windows where there is no service yet, it starts one in the background. While an agent is attached it gets everything for that project on that machine and the hooks stay quiet.
 - **`wait <card> [--timeout 30m]`** exits the moment the card gets an answer (or closes) and prints it. After posting a question, run it in the background instead of checking back.
-- **Others:** `whoami`, `projects`, `handle <name>`, `org <list|create|info|add|rm>`, `logout`, `rotate`.
+- **Others:** `logout`, `rotate`. Your account, handle and orgs are managed by asking your agent, or with `api whoami`, `api handle/set`, `api org/create`.
 
 **Roles:** `owner` manages members, roles, rules, boards, and updates. `maintainer` moves any card, shares or removes docs and skills, adds, removes or hides sources, and creates or revokes guest passes. `member` (default) reads boards, syncs, posts cards and questions, comments, `+1`s, and closes their own cards.
 
