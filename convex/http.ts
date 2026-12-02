@@ -11,7 +11,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.10.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.10.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "10";
 const LOGIN_MINUTES = 10;
@@ -484,6 +484,8 @@ for (const [name, op] of Object.entries(ops)) {
 // Docs live as files on each machine. The agent keeps them current with the CLI; no daemon, no hooks.
 // Up to this many docs, the session start lists what each one is about; past it, names only (action=docs has the rest).
 const ABOUT_IN_SESSION = 40;
+const DOC_CHARS = 60_000; // action=docs name=<doc>: how much of one doc's text a reply carries
+const collectionName = (c: unknown) => (c ? String(c).trim().toLowerCase() : "skills");
 const withAbout = (k: { name: string; hash: string; about?: string }, long: boolean) =>
   `${k.name}@${k.hash}${long && k.about ? ` (${flat(k.about)})` : ""}`;
 
@@ -498,7 +500,8 @@ function skillsLine(project: string, all: { collection: string; name: string; ha
   if (skills.length)
     lines.push(
       `Shared skills: ${skills.map((k) => withAbout(k, long)).join(", ")} ` +
-        `(sync installs or updates them in ${SKILL_DIRS.join(" and ")}; new ones load next session).`,
+        `(sync installs or updates them in ${SKILL_DIRS.join(" and ")}; new ones load next session). ` +
+        `A shared skill that isn't among this session's skills still works now: read it with sharedthink_project action=docs name=<skill> and follow it.`,
     );
   if (docs.length) {
     const by = new Map<string, string[]>();
@@ -633,7 +636,8 @@ const CARD_TOOL = {
 const PROJECT_TOOL = {
   name: "sharedthink_project",
   description:
-    "Manage this project when the user asks. action: members | rules | boards | links | docs (skills, knowledge and other shared files) | " +
+    "Manage this project when the user asks. action: members | rules | boards | links | docs (skills, knowledge and other shared files; " +
+    "with name, and collection when it isn't skills: that doc's text, to read a skill or doc that isn't on this machine) | " +
     "machines (every machine: last seen, last sync, who did the open update): show. " +
     "update_set (text: steps every machine must do once; each machine's agent is told until it confirms) | update_close: owner only. " +
     "update_done (name: this machine's hostname): this machine did the owner's update. " +
@@ -854,6 +858,27 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
         : "no sources";
     }
     case "docs": {
+      // With a name: the doc itself, so a skill works in a session that doesn't have it on disk (not synced, or synced after it started).
+      if (a.name) {
+        const k = await ops["skill/get"](ctx, t, { ...P, name: a.name, collection: a.collection });
+        const files = textFiles(k.files).sort((x, y) => Number(y.path === "SKILL.md") - Number(x.path === "SKILL.md"));
+        let room = DOC_CHARS;
+        const parts = [`${collectionName(a.collection)}/${k.name}@${k.hash}, published by a project owner or maintainer:`];
+        const left: string[] = [];
+        for (const f of files) {
+          // The first file (SKILL.md for a skill) is always shown, cut if it has to be; the others only whole.
+          const first = parts.length === 1;
+          if (f.text === null || (!first && f.text.length > room)) left.push(flat(f.path));
+          else {
+            const cut = f.text.length > room;
+            parts.push(`--- ${flat(f.path)}${cut ? ` (the first ${room} characters)` : ""} ---\n${quoted(f.text.slice(0, room))}`);
+            room -= Math.min(room, f.text.length);
+            if (cut) left.push(`the rest of ${flat(f.path)}`);
+          }
+        }
+        if (left.length) parts.push(`Not shown (binary or too long): ${left.join(", ")}. On disk after: npx -y sharedthink@latest sync --project ${P.project}`);
+        return parts.join("\n\n");
+      }
       const list = await ops.skills(ctx, t, P);
       return list.length
         ? list.map((k: any) => `${k.collection}/${k.name}@${k.hash}${k.about ? `: ${flat(k.about)}` : ""} (by ${flat(k.by)}, ${age(k.updatedAt)})`).join("\n")

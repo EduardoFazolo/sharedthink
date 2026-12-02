@@ -378,15 +378,27 @@ const readManifest = (root, slug, kind = "skills") => {
   return fs.existsSync(f) ? readJson(f, {}) : readJson(legacyManifest(root, slug, kind), {});
 };
 
-// Sync only writes inside the repo's allowed skill/doc roots: in-repo symlinks between those roots
-// (e.g. .agents/skills -> ../.claude/skills) are allowed, but any dangling symlink, symlink at target,
-// or symlink resolving outside the allowed roots (such as into .git/hooks) is refused.
-function insideRepo(root, target) {
-  const real = fs.realpathSync(root);
-  const allowedRoots = [...ALLOWED_DIRS, DOCS_DIR].map((d) => path.join(real, d));
-  const inAllowed = (p) => allowedRoots.some((a) => p === a || p.startsWith(a + path.sep));
-  const rel = path.relative(root, target);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+// Sync only writes inside this repo. A skill folder may be a link to another folder of the repo
+// (e.g. .agents/skills -> ../.claude/skills, or .claude/skills -> ../brain/skills), but a link that leads nowhere,
+// a link at the target itself, or one that leads outside the repo or into .git is refused.
+// Paths are compared the way the disk spells them (realpath.native), so a different case can't get around it.
+const realOf = (p) => {
+  try {
+    return fs.realpathSync.native(p);
+  } catch (e) {
+    if (e.code === "ENOENT") throw e;
+    return fs.realpathSync(p); // volumes the native call can't resolve
+  }
+};
+const within = (dir, p) => {
+  const r = path.relative(dir, p);
+  return r && !r.startsWith("..") && !path.isAbsolute(r) ? r : null;
+};
+// Why sync can't write to target, or null when it can.
+function linkProblem(root, target) {
+  const real = realOf(root);
+  const rel = within(root, target);
+  if (!rel) return "it is outside this repo";
   let cur = root;
   for (const part of rel.split(path.sep)) {
     cur = path.join(cur, part);
@@ -395,20 +407,20 @@ function insideRepo(root, target) {
       lst = fs.lstatSync(cur);
     } catch (e) {
       if (e.code === "ENOENT") break;
-      return false;
+      return "a folder on the way can't be read";
     }
-    if (lst.isSymbolicLink()) {
-      if (cur === target) return false;
-      let resolved;
-      try {
-        resolved = fs.realpathSync(cur);
-      } catch {
-        return false; // dangling symlink
-      }
-      if (!inAllowed(resolved)) return false;
+    if (!lst.isSymbolicLink()) continue;
+    if (cur === target) return "it is a link itself";
+    let resolved;
+    try {
+      resolved = realOf(cur);
+    } catch {
+      return `${path.relative(root, cur)} is a link to a folder that doesn't exist`;
     }
+    const inRepo = within(real, resolved);
+    if (!inRepo || inRepo.split(path.sep)[0].toLowerCase() === ".git") return `${path.relative(root, cur)} is a link that leads outside this repo`;
   }
-  return true;
+  return null;
 }
 
 // What a synced file or folder looks like now, to tell whether someone edited it here since sync wrote it.
@@ -446,39 +458,76 @@ async function syncSkills(slug, { quiet = false } = {}) {
     if (!safeName(k.name) || !safeCollection(k.collection)) console.log(`skipped doc with an unsafe name: ${JSON.stringify(`${k.collection}/${k.name}`)}`);
     else wanted.push({ ...k, dirs: [`${DOCS_DIR}/${k.collection}`] });
   }
+  // Where a skill really sits when its folder is a link (.claude/skills -> brain/skills): git sees that path, so that is hidden too.
+  const hidden = (key) => {
+    const out = [`${key}/`];
+    try {
+      const rel = path.relative(realOf(root), path.join(realOf(path.join(root, path.dirname(key))), path.basename(key))).split(path.sep).join("/");
+      if (rel && rel !== key && !rel.startsWith("..")) out.push(`${rel}/`);
+    } catch {}
+    return out;
+  };
   const toHide = new Set();
   if (wanted.some((k) => k.collection !== "skills")) toHide.add(`${DOCS_DIR}/`);
+  const save = () => {
+    writeJson(manifestFile(root, slug), mans.skills);
+    if (Object.keys(mans.docs).length || fs.existsSync(manifestFile(root, slug, "docs"))) writeJson(manifestFile(root, slug, "docs"), mans.docs);
+    writeJson(manifestFile(root, slug, "sigs"), sigs);
+  };
   const done = [];
+  const own = []; // names the repo already uses for its own files: never touched
+  const notes = []; // what wasn't written and why: printed last, so it is still there when someone reads only the end
   const keep = new Set();
+  // Two skill folders can be one folder (.agents/skills linked to .claude/skills): write it once.
+  const realDir = (d) => {
+    try {
+      return realOf(path.join(root, d));
+    } catch {
+      return null; // not there yet: its own folder
+    }
+  };
+  const sameAs = (d) => ALLOWED_DIRS.slice(0, Math.max(0, ALLOWED_DIRS.indexOf(d))).find((o) => realDir(o) && realDir(o) === realDir(d));
+  // What was recorded under the second name of one folder is carried to the first, the only one sync writes through.
+  for (const key of Object.keys(mans.skills)) {
+    const [d, n] = [key.slice(0, key.lastIndexOf("/")), key.slice(key.lastIndexOf("/") + 1)];
+    const first = ALLOWED_DIRS.includes(d) && sameAs(d);
+    // Only when what is there is still what sync wrote: otherwise it may be the repo's own skill with that name.
+    if (!first || `${first}/${n}` in mans.skills || !sigs[key] || signature(path.join(root, key)) !== sigs[key]) continue;
+    mans.skills[`${first}/${n}`] = mans.skills[key];
+    sigs[`${first}/${n}`] = sigs[key];
+  }
   for (const k of wanted) {
     let files;
     for (const d of k.dirs) {
       const key = `${d}/${k.name}`;
       keep.add(key);
+      if (sameAs(d)) continue;
       const target = path.join(root, d, k.name);
       const exists = fs.existsSync(target);
       const man = manOf(d);
       if (exists && man[key] === k.hash) {
-        if (k.collection === "skills") toHide.add(`${key}/`);
+        if (k.collection === "skills") for (const h of hidden(key)) toHide.add(h);
         continue;
       }
       if (exists && !(key in man)) {
-        console.log(`skipped ${key}: the repo already has its own with that name`);
+        own.push(key);
         continue;
       }
-      if (!insideRepo(root, target)) {
-        console.log(`skipped ${key}: a folder on the way leads outside this repo (symlink)`);
+      const problem = linkProblem(root, target);
+      if (problem) {
+        notes.push(`NOT INSTALLED ${key}: ${problem}`);
         continue;
       }
       if (edited(key, target)) {
-        console.log(`kept ${key}: changed here since the last sync, so the new version wasn't written. Share your change with 'add', or delete it and sync again.`);
+        notes.push(`kept ${key}: changed here since the last sync, so the new version wasn't written. Share your change with 'add', or delete it and sync again.`);
         continue;
       }
       files ??= (await api("skill/get", { project: slug, name: k.name, collection: k.collection })).files;
       writeDoc(target, k.name, files);
       man[key] = k.hash;
       sigs[key] = signature(target);
-      if (k.collection === "skills") toHide.add(`${key}/`);
+      save(); // now, not at the end: if a later download fails, the next sync still knows this one is ours
+      if (k.collection === "skills") for (const h of hidden(key)) toHide.add(h);
       done.push(`${exists ? "updated" : "installed"} ${key}${k.by ? ` (by ${k.by})` : ""}`);
     }
   }
@@ -493,23 +542,25 @@ async function syncSkills(slug, { quiet = false } = {}) {
       }
       if (keep.has(key)) continue;
       const target = path.join(root, key);
-      if (!insideRepo(root, target) || edited(key, target)) {
+      if (ALLOWED_DIRS.includes(d) && sameAs(d)) {
+        // the same folder under its second name: the first name removes it
+      } else if (linkProblem(root, target) || edited(key, target)) {
         console.log(`kept ${key}: removed from the project, but it was changed here (or leads outside the repo). Delete it yourself if you don't need it.`);
       } else {
+        if (ALLOWED_DIRS.includes(d)) toUnhide.push(...hidden(key));
         fs.rmSync(target, { recursive: true, force: true });
         done.push(`removed ${key}`);
-        if (ALLOWED_DIRS.includes(d)) toUnhide.push(`${key}/`);
       }
       delete man[key];
       delete sigs[key];
     }
   if (toUnhide.length) unhideFromGit(root, toUnhide);
-  writeJson(manifestFile(root, slug), mans.skills);
-  if (Object.keys(mans.docs).length || fs.existsSync(manifestFile(root, slug, "docs"))) writeJson(manifestFile(root, slug, "docs"), mans.docs);
-  writeJson(manifestFile(root, slug, "sigs"), sigs);
+  save();
+  if (own.length && !quiet) console.log(`left alone, the repo has its own with that name: ${own.join(", ")}`);
   for (const l of done) console.log(l);
   if (done.some((l) => ALLOWED_DIRS.some((d) => l.includes(` ${d}/`)))) console.log("new or updated skills load in the next session.");
-  else if (!done.length && !quiet) console.log(`up to date (${wanted.length})`);
+  else if (!done.length && !notes.length && !quiet) console.log(`up to date (${wanted.length})`);
+  for (const l of notes) console.log(l);
 }
 
 // Upload a file or a folder as a doc. A folder with SKILL.md is a skill; anything else goes to knowledge unless --to says otherwise.
@@ -535,8 +586,16 @@ async function addDoc(slug, arg, flags) {
   bindRepo(root);
   const mf = manifestFile(root, slug, collection === "skills" ? "skills" : "docs");
   const man = readManifest(root, slug, collection === "skills" ? "skills" : "docs");
+  // Every name it has there: with linked skill folders, one folder is reached by more than one path.
+  const real = (p) => {
+    try {
+      return realOf(p);
+    } catch {
+      return null;
+    }
+  };
   for (const rel of collection === "skills" ? ALLOWED_DIRS : [`${DOCS_DIR}/${collection}`])
-    if (path.resolve(root, rel, name) === src) man[`${rel}/${name}`] = r.hash;
+    if (real(path.resolve(root, rel, name)) === real(src)) man[`${rel}/${name}`] = r.hash;
   writeJson(mf, man);
   await syncSkills(slug, { quiet: true });
 }

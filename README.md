@@ -153,7 +153,8 @@ Technical reference for AI agents interacting with `sharedthink` and developers 
 - **Local paths:**
   - Skills (`collection=skills`): `.claude/skills/<name>/` and `.agents/skills/<name>/` (new/updated skills load on the next session).
   - Docs (`collection=knowledge` or custom): `.sharedthink/<collection>/<name>` (read or grep directly before asking or re-discovering).
-- **Write safety:** `sync` tracks content signatures locally, never overwrites locally modified or repo-owned files, and refuses symlinks resolving outside the allowed roots.
+- **Write safety:** `sync` tracks content signatures locally and never overwrites locally modified or repo-owned files. A skill folder may be a link to another folder of the same repo (for example `.claude/skills` -> `brain/skills`); a link that leads outside the repo or into `.git` is refused, and what wasn't installed is the last thing `sync` prints.
+- **Without files:** an agent can read any shared skill or doc straight from the server (`sharedthink_project action=docs name=<name>`), so a skill works in a session that started before it was synced.
 
 ### CLI reference
 

@@ -1,6 +1,6 @@
 {
   "name": "sharedthink",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "A team's shared brain for AI agents: one live place your agents read from, send to, and you approve.",
   "keywords": [
     "ai",
