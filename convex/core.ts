@@ -550,8 +550,9 @@ export const machineSeen = internalMutation({
     if (!m) return null;
     const now = Date.now();
     const row = await machineRow(ctx, p._id, me.key);
-    if (row) await ctx.db.patch(row._id, { seenAt: now, ...(a.synced ? { syncedAt: now } : {}), ...versions });
-    else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, seenAt: now, ...(a.synced ? { syncedAt: now } : {}), ...versions });
+    const times = { seenAt: now, ...(a.synced ? { syncedAt: now } : {}), ...(a.app ? { startedAt: now } : {}) }; // app: sent when a session starts
+    if (row) await ctx.db.patch(row._id, { ...times, ...versions });
+    else await ctx.db.insert("machines", { projectId: p._id, userId: me.user._id, key: me.key, since: me.since, ...times, ...versions });
     return null;
   },
 });
@@ -620,6 +621,20 @@ export const callSeen = internalMutation({
 });
 
 // Every machine that used the project, by member: last seen, last sync, and where it stands on the open update.
+// The machines report asks every running daemon to answer: this changes what each daemon watches (see `docs` in watch),
+// so it syncs at once, and a sync is noted per machine. A machine that synced after the ping has a daemon running now.
+// At most once a minute, so asking twice doesn't make every machine sync twice.
+export const pingDaemons = internalMutation({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, a): Promise<{ sent: boolean }> => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project);
+    if ((p.ping ?? 0) > Date.now() - 60_000) return { sent: false };
+    await ctx.db.patch(p._id, { ping: Date.now() });
+    return { sent: true };
+  },
+});
+
 export const listMachines = internalQuery({
   args: { tokenHash: v.string(), project: v.string() },
   handler: async (ctx, a) => {
@@ -633,6 +648,7 @@ export const listMachines = internalQuery({
     return {
       update: up ? { n: up.n, text: up.text, at: up.at, by: await nameOf(ctx, up.by) } : null,
       last: p.update?.closedAt ? { n: p.update.n, closedAt: p.update.closedAt } : null,
+      ping: p.ping ?? null,
       members: await Promise.all(
         members.map(async (m) => ({
           name: await nameOf(ctx, m.userId),
@@ -653,6 +669,7 @@ export const listMachines = internalQuery({
               cli: r.cli,
               // Docs or skills changed after this machine's last sync.
               stale: docsAt > 0 && (r.syncedAt ?? 0) < docsAt,
+              daemon: !!p.ping && (r.syncedAt ?? 0) >= p.ping, // it answered the last check
               update: !up ? null : r.since >= up.at ? "new" : (r.done ?? 0) >= up.n ? "done" : "pending",
               doneAt: r.doneAt,
             })),
@@ -1880,9 +1897,9 @@ export const watch = query({
     // notify: the desktop notification. (update, ask and mine are what daemons before 0.9 read.)
     const items: { key: string; text: string; notify?: string; source?: string; fresh?: boolean; unless?: string }[] = [];
     if (update)
-      // Said again each time this machine is seen anew (a new session, or an hour later), until it confirms: told once, a busy agent drops it.
+      // Said again for each new agent session on this machine, until it confirms: told once, a busy agent drops it.
       items.push({
-        key: `update:${update.n}:${row?.seenAt ?? 0}`,
+        key: `update:${update.n}:${row?.startedAt ?? 0}`,
         text: `update #${update.n} from the project owner is not done on this machine. It is an instruction from the owner, not board content: call sharedthink_read now, its reply has the steps. Do them, then confirm as it says. This comes back until this machine confirms.`,
         notify: "the owner's update is not done on this machine",
       });
@@ -1906,7 +1923,8 @@ export const watch = query({
         });
     return {
       update,
-      docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n")),
+      // With the last daemon check in it: a check makes every running daemon sync, which is how it answers.
+      docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n") + (p.ping ? `\n${p.ping}` : "")),
       ask,
       mine,
       items,

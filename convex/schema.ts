@@ -49,6 +49,7 @@ export default defineSchema({
     orgId: v.optional(v.id("orgs")),
     rules: v.string(),
     update: v.optional(v.object({ n: v.number(), text: v.string(), at: v.number(), by: v.id("users"), closedAt: v.optional(v.number()) })),
+    ping: v.optional(v.number()), // when the machines report last asked every daemon to answer (see core.pingDaemons)
     createdAt: v.number(),
   })
     .index("by_slug", ["slug"])
@@ -65,6 +66,7 @@ export default defineSchema({
     cli: v.optional(v.string()), // the sharedthink CLI version that last ran sync here
     since: v.number(), // when this machine logged in
     seenAt: v.number(),
+    startedAt: v.optional(v.number()), // when an agent session last started here
     syncedAt: v.optional(v.number()),
     done: v.optional(v.number()), // the last update (n) this machine confirmed
     doneAt: v.optional(v.number()),

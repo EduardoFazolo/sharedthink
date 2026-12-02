@@ -11,7 +11,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.12.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.12.2"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "11";
 const LOGIN_MINUTES = 10;
@@ -367,7 +367,12 @@ const ops: Record<string, Op> = {
       collection: b.collection ? String(b.collection) : undefined,
     }),
 
-  machines: (ctx, t, b) => ctx.runQuery(internal.core.listMachines, { tokenHash: need(t), project: String(b.project) }),
+  // Asks every daemon to answer first, and gives them a few seconds: the report then says which machines have one running.
+  machines: async (ctx, t, b) => {
+    const { sent } = await ctx.runMutation(internal.core.pingDaemons, { tokenHash: need(t), project: String(b.project) });
+    if (sent) await new Promise((r) => setTimeout(r, 8000));
+    return ctx.runQuery(internal.core.listMachines, { tokenHash: need(t), project: String(b.project) });
+  },
   "update/set": (ctx, t, b) => ctx.runMutation(internal.core.setUpdate, { tokenHash: need(t), project: String(b.project), text: unpin(String(b.text ?? "")) }),
   "update/close": (ctx, t, b) => ctx.runMutation(internal.core.closeUpdate, { tokenHash: need(t), project: String(b.project) }),
   "update/done": (ctx, t, b) =>
@@ -832,12 +837,13 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
             `- ${m.name}${x.name ? ` / ${x.name}` : ""}: seen ${age(x.seenAt)} ago, ` +
               (x.syncedAt ? `synced ${age(x.syncedAt)} ago${x.stale ? " (docs changed since: needs sync)" : ""}` : "never synced") +
               (x.app || x.cli ? ` [${[x.app ? flat(x.app) : "", x.cli ? `sharedthink CLI ${flat(x.cli)}` : ""].filter(Boolean).join(", ")}]` : "") +
-              (x.update === "done" ? `, update done ${age(x.doneAt)} ago` : x.update === "pending" ? ", UPDATE NOT DONE" : x.update === "new" ? ", logged in after the update" : ""),
+              (x.update === "done" ? `, update done ${age(x.doneAt)} ago` : x.update === "pending" ? ", UPDATE NOT DONE" : x.update === "new" ? ", logged in after the update" : "") +
+              (r.ping ? (x.daemon ? ", DAEMON RUNNING" : ", no daemon answered") : ""),
           );
         }
       }
       const foot = !r.update ? "" : pending ? `\n${pending} machine(s) still have to do the update. They are told on every new session.` : "\nEvery machine seen so far did the update: close it with update_close.";
-      return `${head}\n${lines.join("\n")}${foot}\n(A machine is one login. Seen and synced times are noted by the server; machines appear here after their first call. In brackets: the agent app and CLI version each machine last reported. This server is sharedthink ${VERSION}.)`;
+      return `${head}\n${lines.join("\n")}${foot}\n(A machine is one login. Seen and synced times are noted by the server; machines appear here after their first call. DAEMON RUNNING: the machine's daemon answered a check sent just before this report; no answer means no daemon, or the machine is off or asleep. In brackets: the agent app and CLI version each machine last reported. This server is sharedthink ${VERSION}.)`;
     }
     case "update_set": {
       const r = await ops["update/set"](ctx, t, { ...P, text: a.text });
