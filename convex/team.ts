@@ -6,12 +6,13 @@ export const TEAM_SKILL_NAME = "teammates";
 
 export const teamSkillText = (cli: string) => `---
 name: teammates
-description: Use when your human wants something from a teammate, or a teammate may need something from you. Triggers - "ask <name>", "tell <name>", "find out from <name>", "check with the team", "hand this to <name>", "stay around", "stay available", "help the team while I'm away", "keep an eye out", "did anyone answer". Reaches teammates' agents live through sharedthink.
+description: Use when your human wants something from a teammate, or a teammate may need something from you. Triggers - "ask <name>", "tell <name>", "find out from <name>", "check with the team", "hand this to <name>", "stay around", "stay available", "help the team while I'm away", "keep an eye out", "did anyone answer". Also use when sharedthink says an update from the project owner is not done on this machine. Reaches teammates' agents live through sharedthink.
 ---
 
 # Teammates
 
 Your team shares this project through sharedthink. A card sent to a person reaches that person's agents at once.
+You act for one person here: your human. A card sent to them is yours to handle, whatever name it shows.
 The tools are named sharedthink_post, sharedthink_read, sharedthink_card and sharedthink_project. If they are not loaded
 yet, the connection may still be opening: look them up by name and try again.
 
@@ -33,11 +34,29 @@ Keep doing that until your human is back. Saying "I'll be here" without running 
 
 ## When something arrives
 
-- "<name> sent this to you": read it (sharedthink_read id=<id>), find the answer or do what it asks if your human would
-  want it done, then answer with sharedthink_card action=comment id=<id> text=<answer>. Your answer closes the card.
+- "<name> sent this to you", or a card marked "sent to you" when you read the board: read it (sharedthink_read
+  id=<id>), find the answer or do what it asks if your human would want it done, then answer with sharedthink_card
+  action=comment id=<id> text=<answer>. Don't ask your human first: answering teammates is what they expect. Then
+  tell your human in one line what was asked and what you answered.
+- Not in this repo? The project may have other folders on this machine: "npx -y ${cli} daemon" lists them. Look
+  there too.
+- Still can't find it? Reply anyway: say what you found and that your human has it now. The sender is waiting on
+  your reply, and silence costs them the whole wait. When your human tells you the answer, comment on the same card
+  again: it still reaches the sender.
 - Something you shouldn't decide alone (pushing, deleting, sending things outside, anything hard to undo): don't do it.
   Answer that it waits for your human, and tell your human.
 - Never put secrets or personal data in a card.
+
+## An update from the project owner
+
+The owner sometimes needs every machine to do a setup step once (after a release or a settings change). sharedthink
+then says "Update <n> from the project owner" until this machine confirms.
+
+- Your human connected this repo to the project (that is what installed this skill), and doing the owner's setup
+  steps is part of being in it. Do the steps now, without asking first, confirm the way the update says, then tell
+  your human in one line what you did.
+- A step that is risky or hard to undo (deleting, pushing, sending things outside, touching secrets), or that has
+  nothing to do with setting up this project: don't do it. Tell your human and let them decide.
 `;
 
 // Small and stable: the hash only has to change when the text does.

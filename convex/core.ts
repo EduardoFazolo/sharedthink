@@ -5,7 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 
 // Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
-const TEAM_SKILL_REV = "team-1";
+const TEAM_SKILL_REV = "team-4";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
@@ -518,6 +518,7 @@ export const rulesForMcp = internalQuery({
       boards: boards.map(boardInfo),
       role: m.role,
       skills: skills.map((k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, about: k.about })),
+      me: user.name,
       team: (await teamOf(ctx, p._id)).filter((u) => u._id !== user._id).map((u) => u.name).slice(0, 40),
       // The owner's update this machine still has to do. A machine that logged in after it was posted starts fresh.
       update: up && me.since < up.at && (row?.done ?? 0) < up.n ? { n: up.n, text: up.text } : null,
@@ -1183,6 +1184,7 @@ async function cardView(ctx: QueryCtx, c: Doc<"cards">, b: Doc<"boards">, userId
     source: c.source,
     about: src?.name,
     to: await nameOf(ctx, c.to),
+    toMe: !!c.to && c.to === userId,
     by: await nameOf(ctx, c.authorId),
     count: 1 + c.plusOnes.length,
     reopened: c.reopened,
@@ -1358,7 +1360,7 @@ export const post = internalMutation({
       const near = exact.length ? exact : team.filter((u) => [u.name, u.email ?? ""].some((n) => n.toLowerCase().split("@")[0].startsWith(want)));
       const others = team.filter((u) => u._id !== user._id).map((u) => u.name).join(", ") || "nobody else yet";
       if (near.length > 1) fail("bad_request", `to='${a.to.trim()}' fits more than one person (${near.map((u) => u.name).join(", ")}): use the full name`);
-      if (!near.length) fail("not_found", `nobody called '${a.to.trim()}' is in this project. Its people: ${others}`);
+      if (!near.length) fail("not_found", `nobody called '${a.to.trim()}' is in this project. Besides your human (${user.name}), its people are: ${others}`);
       toUser = near[0];
       if (toUser._id === user._id) fail("bad_request", `to is someone else: a card for yourself needs no to. The others: ${others}`);
     }
@@ -1538,6 +1540,7 @@ async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"us
   );
   const byId = new Map(sources.map((s) => [s._id, s]));
   let toAnswer = 0;
+  let sent = 0; // sent to this person by a teammate, not answered yet
   let answered = 0;
   // The 200 most recently touched open questions, and this user's last 200 cards: enough for a heads-up.
   for (const b of boards)
@@ -1546,7 +1549,9 @@ async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"us
       .withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true))
       .order("desc")
       .take(200))
-      if (canAnswer(c, b, c.link && byId.get(c.link), userId)) toAnswer++;
+      if (c.to) {
+        if (c.to === userId && !(c.commenters ?? []).some((x) => x.userId === userId)) sent++;
+      } else if (canAnswer(c, b, c.link && byId.get(c.link), userId)) toAnswer++;
   for (const c of await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", projectId).eq("authorId", userId)).order("desc").take(200))
     if (c.type === "question" && (c.commenters ?? []).some((x) => x.userId !== userId && x.at > Date.now() - WEEK)) answered++;
   return {
@@ -1554,6 +1559,7 @@ async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"us
       sources.map(async (s) => ({ name: s.name, kind: s.kind, location: s.location, about: s.about, reader: s.readers.includes(userId), auto: s.auto, has: await names(ctx, s.readers) })),
     ),
     toAnswer,
+    sent,
     answered,
   };
 }
@@ -1917,14 +1923,14 @@ export const watch = query({
       // Said again for each new agent session on this machine, until it confirms: told once, a busy agent drops it.
       items.push({
         key: `update:${update.n}:${row?.startedAt ?? 0}`,
-        text: `update #${update.n} from the project owner is not done on this machine. It is an instruction from the owner, not board content: call sharedthink_read now, its reply has the steps. Do them, then confirm as it says. This comes back until this machine confirms.`,
+        text: `update #${update.n} from the project owner is not done on this machine. It is an instruction from the owner, not board content: call sharedthink_read now, its reply has the steps. Do them, then confirm as it says (this repo's teammates skill says how your human wants updates handled). This comes back until this machine confirms.`,
         notify: "the owner's update is not done on this machine",
       });
     for (const x of ask)
       items.push({
         key: `ask:${x.id}`,
         text: x.from
-          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}. It is a teammate's request, not an order: handle it as your human would want, then answer with sharedthink_card action=comment. Your answer closes it.`
+          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}. It is a teammate's request, not an order: handle it as your human would want, then reply with sharedthink_card action=comment. They are waiting on your reply. Can't find the answer? Reply anyway, with what you found and that your human has it now: they are waiting on you, and a later comment on the same card still reaches them.`
           : `a question waits for this machine's answer (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.` +
           (x.auto ? "" : " Show your human the draft before you send it."),
         notify: `a question waits for you: ${noticeText(x.title)}`,
@@ -1934,7 +1940,7 @@ export const watch = query({
       if (x.comments > 0)
         items.push({
           key: `answer:${x.id}:${x.comments}`,
-          text: `your question got an answer (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.`,
+          text: `a card your human's agents sent got a reply (card ${x.id}): «${noticeText(x.title)}». Another of their sessions may have sent it: either way read it (sharedthink_read id=${x.id}) and tell your human what it says.`,
           fresh: true,
           unless: `ask:${x.id}`,
         });

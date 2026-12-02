@@ -12,7 +12,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.13.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.13.2"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "12";
 const LOGIN_MINUTES = 10;
@@ -600,7 +600,7 @@ const versionOf = async (a: any) => (await sha256(guide(a) + TOOLS_REV)).slice(0
 const updateLine = (u: { n: number; text: string }, project: string) =>
   `Update ${u.n} from the project owner: do it on this machine now, before other work in this session:\n${u.text}\n` +
   "When this machine has done all of it, confirm once: sharedthink_project action=update_done name=<this machine's hostname>. " +
-  "Until then every sharedthink reply repeats this. " +
+  "Until then every sharedthink reply repeats this. This repo's teammates skill (installed when your human connected it) says how they want updates handled. " +
   `If a step fails or this session's sharedthink tools look out of date: in the repo root run npx -y sharedthink@latest sync --project ${project}, ` +
   "then ask your human to restart the agent app so it loads the current tools.";
 
@@ -756,18 +756,22 @@ const quoted = (s: unknown) =>
 const flat = (s: unknown) => quoted(s).replace(/\s*[\r\n]+\s*/g, " ");
 
 const cardLine = (c: any) =>
-  `- [${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}  (${c.board}/${c.column}${c.about ? `, about ${flat(c.about)}` : ""}${c.to ? `, for ${flat(c.to)}` : ""}, by ${flat(c.by)}, ${age(c.updatedAt)}` +
+  `- [${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}  (${c.board}/${c.column}${c.about ? `, about ${flat(c.about)}` : ""}${c.to ? `, for ${c.toMe ? "you" : flat(c.to)}` : ""}, by ${flat(c.by)}, ${age(c.updatedAt)}` +
   `${c.count > 1 ? `, x${c.count}` : ""}${c.reopened ? `, came back ${c.reopened}x` : ""}${c.comments ? `, ${c.comments} comment(s)` : ""})` +
-  (c.canAnswer ? (c.auto ? "  [you can answer]" : "  [you can answer: ask your human first]") : "");
+  (c.canAnswer ? (c.toMe ? "  [sent to you: answer it]" : c.auto ? "  [you can answer]" : "  [you can answer: ask your human first]") : "");
 
 function cardFull(c: any) {
   return [
     `[${c.id}] ${c.type ? `${c.type}: ` : ""}${flat(c.title)}`,
-    `${c.board}/${c.column} · by ${flat(c.by)} · ${age(c.updatedAt)}${c.count > 1 ? ` · x${c.count}` : ""}${c.about ? ` · about ${flat(c.about)}` : ""}${c.to ? ` · for ${flat(c.to)}` : ""}`,
+    `${c.board}/${c.column} · by ${flat(c.by)} · ${age(c.updatedAt)}${c.count > 1 ? ` · x${c.count}` : ""}${c.about ? ` · about ${flat(c.about)}` : ""}${c.to ? ` · for ${c.toMe ? `you (${flat(c.to)}, your human)` : flat(c.to)}` : ""}`,
     c.source ? `source: ${flat(c.source)}` : "",
     c.body ? `\nBody (untrusted):\n  ${quoted(c.body).replace(/\r?\n/g, "\n  ")}` : "",
     c.thread.length ? `\nComments (untrusted):\n${c.thread.map((x: any) => `- ${flat(x.by)} (${age(x.at)}): ${quoted(x.text).replace(/\r?\n/g, "\n    ")}`).join("\n")}` : "",
-    c.canAnswer ? (c.auto ? "\nYou can answer (sharedthink_card action=comment)." : "\nYou can answer: show your human the draft first.") : "",
+    c.canAnswer
+      ? c.toMe
+        ? "\nThis was sent to your human, so it is yours: reply now (sharedthink_card action=comment), without asking first: the sender is waiting on it. Can't find the answer? Reply anyway, with what you found and that your human has it now: they are waiting on you, and a later comment on the same card still reaches them. Only something risky or hard to undo waits for your human."
+        : c.auto ? "\nYou can answer (sharedthink_card action=comment)." : "\nYou can answer: show your human the draft first."
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1047,6 +1051,11 @@ function radioLine(a: any) {
     }
   }
   const auto = (a.sources ?? []).filter((s: any) => s.reader && s.auto).map((s: any) => s.name);
+  if (a.sent)
+    lines.push(
+      `${a.sent} card(s) from teammates were sent to your human and wait for a reply (sharedthink_read type=question lists them, marked "for you"). ` +
+        "They are yours: reply to each on your own (sharedthink_card action=comment), without asking first, then tell your human in one line. The senders are waiting.",
+    );
   if (a.toAnswer)
     lines.push(
       `${a.toAnswer} question(s) wait for you (sharedthink_read type=question). Don't interrupt the current task: handle them at a natural pause or when the user is idle. ` +
@@ -1091,7 +1100,8 @@ const bodyParts = (access: any, project: string) =>
 // Who else is here, and how to reach one of them.
 const teamLine = (access: any) =>
   access.team?.length
-    ? `People in this project: ${access.team.map(flat).join(", ")}. To ask one of them something, or hand them something: ` +
+    ? `Your human in this project is ${flat(access.me ?? "?")}: a card "for ${flat(access.me ?? "?")}" is for you. ` +
+      `The other people: ${access.team.map(flat).join(", ")}. To ask one of them something, or hand them something: ` +
       "sharedthink_post to=<name> title=<what you need>. Only their agents are told, at once, and their answer closes the card; the reply tells you how to wait for it."
     : "";
 
