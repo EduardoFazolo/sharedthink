@@ -256,10 +256,13 @@ function bindRepo(root) {
   writeJson(CONFIG, { ...c, repos: { ...(c.repos || {}), [root]: serverUrl() } }, 0o600);
 }
 
-// On Windows `claude` is a .cmd shim, which only runs through the shell.
-// Nothing the shell would read as a command ever reaches it: such args aren't run (the caller prints the manual step).
+// On Windows `claude` is either a real program (claude.exe), which runs like anywhere else, or a .cmd shim, which only
+// runs through the shell. Nothing the shell would read as a command ever reaches it: such args aren't run (the caller
+// prints the manual step).
 function claude(args, opts) {
   if (process.platform !== "win32") return spawnSync("claude", args, opts);
+  const direct = spawnSync("claude.exe", args, { ...opts, windowsHide: true });
+  if (direct.error?.code !== "ENOENT") return direct;
   if (args.some((a) => /["%!^&|<>`$\r\n]/.test(a))) return { status: 1 };
   return spawnSync("claude " + args.map((a) => `"${a}"`).join(" "), { ...opts, shell: true });
 }
@@ -276,7 +279,8 @@ function openBrowser(url) {
 
 // Adds the MCP server for this repo only (local scope). The token lives in Claude's local config, never in the repo.
 function addMcp(root, slug) {
-  const url = `${serverUrl()}/mcp?project=${encodeURIComponent(slug)}`;
+  // The slash of <owner>/<name> stays as it is: a % in the url would stop the Windows shell path of claude() above.
+  const url = `${serverUrl()}/mcp?project=${encodeURIComponent(slug).replace(/%2F/gi, "/")}`;
   claude(["mcp", "remove", "--scope", "local", "sharedthink"], { cwd: root, stdio: "ignore" });
   const r = claude(
     ["mcp", "add", "--transport", "http", "--scope", "local", "sharedthink", url, "--header", `Authorization: Bearer ${needToken()}`],
@@ -921,6 +925,8 @@ function copyCli() {
 // window) and, should it die, again by the next agent prompt or sync on this machine.
 const WIN_RUN = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 function serviceFiles() {
+  // One service per user, whatever home this CLI was given: a CLI on its own home (tests, sandboxes) leaves it alone.
+  if (process.env.SHAREDTHINK_HOME) return null;
   if (process.platform === "win32") return { kind: "winrun", file: path.join(HOME, "daemon.run") };
   if (process.platform === "darwin") return { kind: "launchd", file: path.join(os.homedir(), "Library", "LaunchAgents", `${LABEL}.plist`) };
   if (process.platform === "linux") return { kind: "systemd", file: path.join(os.homedir(), ".config", "systemd", "user", "sharedthink.service") };
@@ -930,7 +936,7 @@ const xml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 
 function daemonInstall() {
   const svc = serviceFiles();
-  if (!svc) return { ok: false, why: `no background service on ${process.platform}: keep 'sharedthink daemon run' open in a terminal` };
+  if (!svc) return { ok: false, why: `no background service ${process.env.SHAREDTHINK_HOME ? "with SHAREDTHINK_HOME set" : `on ${process.platform}`}: keep 'sharedthink daemon run' open in a terminal` };
   if (typeof WebSocket === "undefined") return { ok: false, why: `the daemon needs Node 22 or newer (this is ${process.version})` };
   copyCli();
   const env = { PATH: process.env.PATH, ...(process.env.SHAREDTHINK_HOME ? { SHAREDTHINK_HOME: HOME } : {}) };
