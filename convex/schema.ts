@@ -9,8 +9,6 @@ export default defineSchema({
     handle: v.optional(v.string()), // personal namespace (like a GitHub username): owns <handle>/*
     googleSub: v.optional(v.string()), // the Google account behind this user, set at first login (an email can change hands)
     disabled: v.optional(v.boolean()), // set by admin:revokeUser so the user cannot log back in
-    // An agent with a key instead of a login: a member of this one project, made by one of its owners or maintainers.
-    agent: v.optional(v.object({ projectId: v.id("projects"), by: v.id("users") })),
     createdAt: v.number(),
   })
     .index("by_name", ["name"])
@@ -39,6 +37,9 @@ export default defineSchema({
     createdAt: v.number(),
     seenAt: v.optional(v.number()), // last call that named a project this login can't open (see core.callSeen)
     seenProject: v.optional(v.string()),
+    // Set: not a login but a key an owner or maintainer made for one of their agents (see core.agentKey). It is that
+    // person, in this one project only.
+    key: v.optional(v.object({ projectId: v.id("projects"), name: v.string() })),
   })
     .index("by_token", ["tokenHash"])
     .index("by_user", ["userId"]),
