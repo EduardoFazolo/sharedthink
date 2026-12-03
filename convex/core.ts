@@ -5,7 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 
 // Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
-const TEAM_SKILL_REV = "team-5";
+const TEAM_SKILL_REV = "team-6";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
@@ -504,7 +504,7 @@ export const rulesForMcp = internalQuery({
     if (!m) return null;
     const boards = await boardsOf(ctx, p._id);
     const radio = await radioFor(ctx, p._id, user._id, boards);
-    const skills = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const skills = (await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).filter((k) => seenBy(k, user._id));
     const me = (await machineOf(ctx, tokenHash))!;
     const row = await machineRow(ctx, p._id, me.key);
     const up = openUpdate(p);
@@ -655,7 +655,7 @@ export const listMachines = internalQuery({
     const up = openUpdate(p);
     const rows = await machinesOf(ctx, p._id);
     const members = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id)).collect();
-    const docs = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const docs = (await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).filter((k) => seenBy(k, null));
     const docsAt = docs.reduce((t, k) => Math.max(t, k.updatedAt), 0);
     return {
       update: up ? { n: up.n, text: up.text, at: up.at, by: await nameOf(ctx, up.by) } : null,
@@ -733,6 +733,12 @@ export const removeMember = internalMutation({
         await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== target._id), hidden: (s.hidden ?? []).filter((r) => r !== target._id) });
     for (const mc of await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", project._id)).collect())
       if (mc.userId === target._id) await ctx.db.delete(mc._id);
+    // Their private docs were only theirs to see: gone with them.
+    for (const k of await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", project._id)).collect())
+      if (k.collection === PRIVATE && k.authorId === target._id) {
+        await ctx.storage.delete(k.storageId);
+        await ctx.db.delete(k._id);
+      }
     // Open cards that were for them go back to the team: nobody else could answer them.
     for (const b of await boardsOf(ctx, project._id))
       for (const c of await ctx.db.query("cards").withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true)).take(500))
@@ -806,12 +812,19 @@ const collectionOf = (c?: string) => {
   return x;
 };
 
-async function skillRow(ctx: QueryCtx, projectId: Id<"projects">, name: string, collection: string) {
+// The collection that is each person's own: a doc there is seen, synced and changed only by who wrote it, on all their
+// machines. Two people can each have one of the same name.
+const PRIVATE = "private";
+const MAX_PRIVATE = 30;
+const seenBy = (k: { collection?: string; authorId: Id<"users"> }, me: Id<"users"> | null) => (k.collection ?? "skills") !== PRIVATE || k.authorId === me;
+
+// me: whose private docs count. null (a guest pass): nobody's.
+async function skillRow(ctx: QueryCtx, projectId: Id<"projects">, name: string, collection: string, me: Id<"users"> | null) {
   const rows = await ctx.db
     .query("skills")
     .withIndex("by_project_name", (q) => q.eq("projectId", projectId).eq("name", name))
     .collect();
-  return rows.find((k) => (k.collection ?? "skills") === collection) ?? null;
+  return rows.find((k) => (k.collection ?? "skills") === collection && seenBy(k, me)) ?? null;
 }
 
 export const listSkills = internalQuery({
@@ -819,9 +832,17 @@ export const listSkills = internalQuery({
   handler: async (ctx, { tokenHash, project }) => {
     const user = await userFromToken(ctx, tokenHash);
     const { project: p } = await membership(ctx, user, project);
-    const rows = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const rows = (await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).filter((k) => seenBy(k, user._id));
     return Promise.all(
-      rows.map(async (k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, about: k.about, by: await nameOf(ctx, k.authorId), updatedAt: k.updatedAt })),
+      rows.map(async (k) => ({
+        collection: k.collection ?? "skills",
+        name: k.name,
+        hash: k.hash,
+        about: k.about,
+        by: await nameOf(ctx, k.authorId),
+        updatedAt: k.updatedAt,
+        ...(k.collection === PRIVATE ? { visibleTo: "only you: no other member's list has it" } : {}),
+      })),
     );
   },
 });
@@ -831,7 +852,7 @@ export const getSkill = internalQuery({
   handler: async (ctx, { tokenHash, project, name, collection }) => {
     const user = await userFromToken(ctx, tokenHash);
     const { project: p } = await membership(ctx, user, project);
-    const k = await skillRow(ctx, p._id, name, collectionOf(collection));
+    const k = await skillRow(ctx, p._id, name, collectionOf(collection), user._id);
     if (!k) fail("not_found", `no '${name}' in ${collectionOf(collection)} of '${project}'`);
     return { name: k.name, hash: k.hash, storageId: k.storageId };
   },
@@ -844,10 +865,10 @@ export const putSkill = internalMutation({
   args: { tokenHash: v.string(), project: v.string(), name: v.string(), collection: v.optional(v.string()), hash: v.string(), storageId: v.id("_storage"), about: v.optional(v.string()) },
   handler: async (ctx, { tokenHash, project, name, hash, storageId, about, ...a }) => {
     const user = await userFromToken(ctx, tokenHash);
-    const { project: p } = await membership(ctx, user, project, "maintainer");
     const collection = collectionOf(a.collection);
+    const { project: p } = await membership(ctx, user, project, collection === PRIVATE ? undefined : "maintainer");
     if (!SKILL_NAME.test(name)) fail("bad_request", "name: letters, digits, dots, dashes, underscores");
-    const k = await skillRow(ctx, p._id, name, collection);
+    const k = await skillRow(ctx, p._id, name, collection, user._id);
     if (k?.hash === hash) {
       await ctx.storage.delete(storageId);
       if (k.about !== about) await ctx.db.patch(k._id, { about });
@@ -858,8 +879,10 @@ export const putSkill = internalMutation({
       await ctx.db.patch(k._id, { hash, storageId, about, authorId: user._id, updatedAt: Date.now() });
       return { name, collection, hash, status: "updated" };
     }
-    const existing = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).take(MAX_DOCS);
-    if (existing.length >= MAX_DOCS) fail("bad_request", `max ${MAX_DOCS} shared docs/skills per project`);
+    const all = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    if (collection === PRIVATE) {
+      if (all.filter((x) => x.collection === PRIVATE && x.authorId === user._id).length >= MAX_PRIVATE) fail("bad_request", `max ${MAX_PRIVATE} private docs per person in a project`);
+    } else if (all.filter((x) => x.collection !== PRIVATE).length >= MAX_DOCS) fail("bad_request", `max ${MAX_DOCS} shared docs/skills per project`);
     await ctx.db.insert("skills", { projectId: p._id, collection, name, hash, storageId, about, authorId: user._id, updatedAt: Date.now() });
     return { name, collection, hash, status: "added" };
   },
@@ -869,8 +892,8 @@ export const removeSkill = internalMutation({
   args: { tokenHash: v.string(), project: v.string(), name: v.string(), collection: v.optional(v.string()) },
   handler: async (ctx, { tokenHash, project, name, collection }) => {
     const user = await userFromToken(ctx, tokenHash);
-    const { project: p } = await membership(ctx, user, project, "maintainer");
-    const k = await skillRow(ctx, p._id, name, collectionOf(collection));
+    const { project: p } = await membership(ctx, user, project, collectionOf(collection) === PRIVATE ? undefined : "maintainer");
+    const k = await skillRow(ctx, p._id, name, collectionOf(collection), user._id);
     if (!k) fail("not_found", `no '${name}' in ${collectionOf(collection)} of '${project}'`);
     await ctx.storage.delete(k.storageId);
     await ctx.db.delete(k._id);
@@ -1710,7 +1733,7 @@ export const guestCreate = internalMutation({
     for (const d of [...new Set(a.docs.map((x) => x.trim()).filter(Boolean))]) {
       const [collection, ...rest] = d.split("/");
       const docName = rest.join("/");
-      if (!docName || !(await skillRow(ctx, p._id, docName, collectionOf(collection))))
+      if (!docName || !(await skillRow(ctx, p._id, docName, collectionOf(collection), null)))
         fail("not_found", `no doc '${d}' in '${project}'. Name each doc as collection/name, as action=docs lists them.`);
       docs.push(`${collectionOf(collection)}/${docName}`);
     }
@@ -1762,7 +1785,7 @@ export const guestView = internalQuery({
     const docs = [];
     for (const d of g.docs) {
       const [collection, ...rest] = d.split("/");
-      const k = await skillRow(ctx, g.projectId, rest.join("/"), collection);
+      const k = await skillRow(ctx, g.projectId, rest.join("/"), collection, null);
       if (k) docs.push({ path: d, about: k.about });
     }
     return { project: p.slug, name: g.name, docs, expiresAt: g.expiresAt, questions: questions.reverse(), left: GUEST_QUESTIONS - g.cards.length };
@@ -1775,7 +1798,7 @@ export const guestDoc = internalQuery({
     const g = await guestByCode(ctx, codeHash);
     if (!g.docs.includes(doc)) fail("not_found", "that doc is not part of this pass");
     const [collection, ...rest] = doc.split("/");
-    const k = await skillRow(ctx, g.projectId, rest.join("/"), collection);
+    const k = await skillRow(ctx, g.projectId, rest.join("/"), collection, null);
     if (!k) fail("not_found", "that doc was removed");
     return { storageId: k.storageId };
   },
@@ -1883,7 +1906,7 @@ export const watch = query({
     const { user, tokenRow, p, role } = w;
     const row = await machineRow(ctx, p._id, String(tokenRow._id));
     const up = openUpdate(p);
-    const skills = await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect();
+    const skills = (await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).filter((k) => seenBy(k, user._id));
     const sources = new Map(
       (await ctx.db.query("sources").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).map((s) => [s._id, s]),
     );

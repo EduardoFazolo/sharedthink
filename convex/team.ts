@@ -6,7 +6,7 @@ export const TEAM_SKILL_NAME = "teammates";
 
 export const teamSkillText = (cli: string) => `---
 name: teammates
-description: Use when your human wants something from a teammate, or a teammate may need something from you. Triggers - "ask <name>", "tell <name>", "find out from <name>", "check with the team", "hand this to <name>", "stay around", "stay available", "help the team while I'm away", "keep an eye out", "did anyone answer". Also use when sharedthink says an update from the project owner is not done on this machine. Reaches teammates' agents live through sharedthink.
+description: Use when your human wants something from a teammate, or a teammate may need something from you. Triggers - "ask <name>", "tell <name>", "find out from <name>", "check with the team", "hand this to <name>", "stay around", "stay available", "help the team while I'm away", "keep an eye out", "did anyone answer". Also use when sharedthink says an update from the project owner is not done on this machine. Also use when your human tells you how they personally like to work, or something that is only theirs to keep ("that is just me", "keep it to me", "don't share this", "my own way", "remember this for me"). Reaches teammates' agents live through sharedthink.
 ---
 
 # Teammates
@@ -60,6 +60,24 @@ then says "Update <n> from the project owner" until this machine confirms.
   your human in one line what you did.
 - A step that is risky or hard to undo (deleting, pushing, sending things outside, touching secrets), or that has
   nothing to do with setting up this project: don't do it. Tell your human and let them decide.
+
+## Something that is only your human's
+
+Their own way of working, their preferences, notes they don't want the team to have. Your own memory keeps it on one
+machine and in one app. Their private docs keep it for them on every machine they use, out of git, and no teammate
+or owner can see them.
+
+1. Write it to a file, named for what it is (handover-notes.md, my-way.md).
+2. Run from the repo root: npx -y ${cli} add <that file> --to private
+3. Delete the file you wrote: sync puts it in .sharedthink/private/, which git ignores.
+
+It really is private: the server shows a private doc only to who wrote it. You see it in the docs list because you
+act for them; no teammate's list has it, and the owner's doesn't either. The command's last words, "Others get it on
+their next sync", mean your human's own other machines.
+
+Read .sharedthink/private/ when you start work here: it says how your human wants things done. Changed one? Edit it
+there and run: npx -y ${cli} add .sharedthink/private/<name>
+Never put what is only theirs on a card or in a shared doc unless they ask you to share it.
 `;
 
 // Small and stable: the hash only has to change when the text does.
