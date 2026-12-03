@@ -48,6 +48,8 @@ async function userFromToken(ctx: QueryCtx, tokenHash: string) {
   return found.user;
 }
 
+// An agent key works in the one project it was made for: no projects, orgs or handle of its own.
+const AGENT_ONLY = "an agent key works only in the project it was made for";
 export const HANDLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const HANDLE_RULE = "handle/org: lowercase letters, digits, dashes (max 40)";
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}(\/[a-z0-9][a-z0-9-]{0,39})?$/;
@@ -153,6 +155,7 @@ export const setHandle = internalMutation({
   args: { tokenHash: v.string(), handle: v.string() },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
+    if (user.agent) fail("forbidden", AGENT_ONLY);
     const h = a.handle.trim().toLowerCase();
     if (!HANDLE.test(h)) fail("bad_request", HANDLE_RULE);
     if (await namespaceTaken(ctx, h, user._id)) fail("bad_request", `'${h}' is already taken`);
@@ -165,6 +168,7 @@ export const createOrg = internalMutation({
   args: { tokenHash: v.string(), slug: v.string() },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
+    if (user.agent) fail("forbidden", AGENT_ONLY);
     const slug = a.slug.trim().toLowerCase();
     if (!HANDLE.test(slug)) fail("bad_request", HANDLE_RULE);
     if (await namespaceTaken(ctx, slug)) fail("bad_request", `'${slug}' is already taken`);
@@ -252,6 +256,7 @@ export const createProject = internalMutation({
   args: { tokenHash: v.string(), slug: v.string() },
   handler: async (ctx, { tokenHash, slug: rawSlug }) => {
     const user = await userFromToken(ctx, tokenHash);
+    if (user.agent) fail("forbidden", AGENT_ONLY);
     const clean = rawSlug.trim().toLowerCase();
     if (!SLUG.test(clean)) fail("bad_request", SLUG_RULE);
     const handle = await ensureHandle(ctx, user);
@@ -519,6 +524,7 @@ export const rulesForMcp = internalQuery({
       role: m.role,
       skills: skills.map((k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, about: k.about })),
       me: user.name,
+      agentBy: user.agent ? await nameOf(ctx, user.agent.by) : undefined, // set: this caller is an agent on a key, made by that person
       team: (await teamOf(ctx, p._id)).filter((u) => u._id !== user._id).map((u) => u.name).slice(0, 40),
       // The owner's update this machine still has to do. A machine that logged in after it was posted starts fresh.
       update: up && me.since < up.at && (row?.done ?? 0) < up.n ? { n: up.n, text: up.text } : null,
@@ -699,7 +705,12 @@ export const listMembers = internalQuery({
     const user = await userFromToken(ctx, tokenHash);
     const { project: p } = await membership(ctx, user, project);
     const rows = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", p._id)).collect();
-    return Promise.all(rows.map(async (m) => ({ name: await nameOf(ctx, m.userId), role: m.role })));
+    return Promise.all(
+      rows.map(async (m) => {
+        const u = await ctx.db.get(m.userId);
+        return { name: u?.name ?? "?", role: m.role, ...(u?.agent ? { agent: true, by: await nameOf(ctx, u.agent.by) } : {}) };
+      }),
+    );
   },
 });
 
@@ -709,9 +720,12 @@ export const removeMember = internalMutation({
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
     const { project } = await membership(ctx, user, a.project, "owner");
+    // In this project first: an agent key's name is only unique here.
+    const here = (await teamOf(ctx, project._id)).filter((u) => u.name === a.name || (u.email && u.email === normEmail(a.name)));
     const target =
+      here[0] ??
       (await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", normEmail(a.name))).unique()) ??
-      (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", a.name)).unique());
+      (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", a.name)).first());
     if (!target) {
       // Not signed up yet: cancel their invite instead.
       const inv = (await ctx.db.query("invites").withIndex("by_email", (q) => q.eq("email", normEmail(a.name))).collect()).find(
@@ -743,7 +757,42 @@ export const removeMember = internalMutation({
     for (const b of await boardsOf(ctx, project._id))
       for (const c of await ctx.db.query("cards").withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true)).take(500))
         if (c.to === target._id) await ctx.db.patch(c._id, { to: undefined });
+    // An agent key lived only here: its key stops working and the account goes.
+    if (target.agent?.projectId === project._id) {
+      for (const t of await ctx.db.query("tokens").withIndex("by_user", (q) => q.eq("userId", target._id)).collect()) await ctx.db.delete(t._id);
+      await ctx.db.patch(target._id, { disabled: true });
+    }
     return { project: project.slug, removed: a.name };
+  },
+});
+
+// An agent that isn't a person's: a key for it, made by an owner or maintainer. It becomes a member of this project under
+// its name, so teammates can send it cards and its cards say who wrote them. It needs no login and can open nothing else.
+// The same name again replaces the key (the old one stops working).
+const AGENT_NAME = /^[a-z][a-z0-9-]{1,29}$/;
+const MAX_AGENTS = 10;
+export const agentKey = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), name: v.string(), keyHash: v.string() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project: p } = await membership(ctx, user, a.project, "maintainer");
+    if (user.agent) fail("forbidden", "an agent key can't make keys");
+    const name = a.name.trim().toLowerCase();
+    if (!AGENT_NAME.test(name)) fail("bad_request", "name: what the agent is called here, 2-30 lowercase letters, digits or dashes (like hermes)");
+    const team = await teamOf(ctx, p._id);
+    // to=<name> takes a first name: the agent's name must not fit a person's.
+    const same = team.find((u) => (u.agent ? u.name === name : [u.name, u.email ?? ""].some((n) => n.toLowerCase().split("@")[0].startsWith(name))));
+    if (same && same.agent?.projectId !== p._id) fail("bad_request", `'${name}' would be mistaken for ${same.name}, a person in this project: pick another name`);
+    if (same) {
+      for (const t of await ctx.db.query("tokens").withIndex("by_user", (q) => q.eq("userId", same._id)).collect()) await ctx.db.delete(t._id);
+      await ctx.db.insert("tokens", { userId: same._id, tokenHash: a.keyHash, createdAt: Date.now() });
+      return { project: p.slug, name, status: "replaced" };
+    }
+    if (team.filter((u) => u.agent).length >= MAX_AGENTS) fail("bad_request", `max ${MAX_AGENTS} agent keys per project`);
+    const id = await ctx.db.insert("users", { name, agent: { projectId: p._id, by: user._id }, createdAt: Date.now() });
+    await ctx.db.insert("members", { projectId: p._id, userId: id, role: "member" });
+    await ctx.db.insert("tokens", { userId: id, tokenHash: a.keyHash, createdAt: Date.now() });
+    return { project: p.slug, name, status: "created" };
   },
 });
 
@@ -930,7 +979,8 @@ async function hiddenFrom(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"
 
 async function userByEmail(ctx: QueryCtx, email: string) {
   const u = await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", normEmail(email))).unique();
-  return u ?? (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", email)).unique());
+  // People only: an agent key's name is unique in its project alone, and it is managed with agent_key and remove.
+  return u ?? (await ctx.db.query("users").withIndex("by_name", (q) => q.eq("name", email)).collect()).find((x) => !x.agent) ?? null;
 }
 
 const names = (ctx: QueryCtx, ids: Id<"users">[]) => Promise.all(ids.map(async (r) => (await nameOf(ctx, r)) ?? "?"));
