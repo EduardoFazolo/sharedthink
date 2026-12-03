@@ -27,10 +27,13 @@ yet, the connection may still be opening: look them up by name and try again.
 
 Run this in the background, from the repo root:
 
-    npx -y ${cli} daemon attach
+    npx -y ${cli} daemon attach --timeout 25m
 
-It exits the moment something arrives for this machine and prints it. Handle what it printed, then run it again.
-Keep doing that until your human is back. Saying "I'll be here" without running it means you hear nothing.
+It exits the moment something arrives for this machine and prints it. Handle what it printed, then run the same
+command again, --timeout included. It also exits when the time is up with nothing arrived, or your tool may stop it:
+either way run it again right away, saying nothing to your human. You are deaf from the moment it ends until you
+run it again. Keep doing that until your human is back or tells you to stop. Saying "I'll be here" without running
+it means you hear nothing.
 
 ## When something arrives
 
