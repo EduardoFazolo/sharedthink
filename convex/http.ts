@@ -12,9 +12,9 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.15.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.15.2"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
-const TOOLS_REV = "15";
+const TOOLS_REV = "16";
 const LOGIN_MINUTES = 10;
 const SKILL_DIRS = [".claude/skills", ".agents/skills"]; // Claude, Codex
 const SKILL_NOTE = "new or updated skills load in the next session.";
@@ -415,15 +415,12 @@ const ops: Record<string, Op> = {
 
   links: (ctx, t, b) => ctx.runQuery(internal.core.listSources, { tokenHash: need(t), project: String(b.project) }),
 
-  // A key for an agent that can't log in with a browser (see core.agentKey). Made here and returned once; only its hash is stored.
-  "key/create": async (ctx, t, b) => {
+  // A key for an agent that is nobody's own (see core.agentKey). The key is made here and returned once; only its hash is stored.
+  "agent/key": async (ctx, t, b) => {
     const key = newToken("st_");
     const r = await ctx.runMutation(internal.core.agentKey, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? ""), keyHash: await sha256(key) });
     return { ...r, key, mcp: `${process.env.CONVEX_SITE_URL}/mcp?project=${r.project}` };
   },
-  "key/list": (ctx, t, b) => ctx.runQuery(internal.core.agentKeys, { tokenHash: need(t), project: String(b.project) }),
-  "key/rm": (ctx, t, b) =>
-    ctx.runMutation(internal.core.agentKeyRemove, { tokenHash: need(t), project: String(b.project), name: String(b.name ?? ""), of: b.of ? String(b.of) : undefined }),
 
   rotate: async (ctx, t) => {
     const token = newToken("st_");
@@ -480,9 +477,7 @@ const API_DOCS: [string, string, string][] = [
   ["link/hide", "project, name, email, hide?", "hide a source from a person, or show it again with hide: false (owner or maintainer)"],
   ["have", "project, name, have?", "you have this source on a machine (have: false: no longer)"],
   ["guest/create", "project, name, docs, hours?", "a guest pass: a code that lets an outsider read those docs and ask questions (owner or maintainer)"],
-  ["key/create", "project, name", "a key for one of your agents that can't log in with a browser: it is you, in this project only (owner or maintainer). Returned once; the same name again replaces it"],
-  ["key/list", "project", "your agent keys here (the owner sees everyone's)"],
-  ["key/rm", "project, name, of?", "end an agent key: yours, or (owner) of=<person>'s"],
+  ["agent/key", "project, name", "a key for an agent that is nobody's own: it becomes member <name> of this project, no sign-up (owner or maintainer). Returned once; same name again replaces it; remove ends it"],
   ["guest/list", "project", "the guest passes"],
   ["guest/rm", "project, name", "end a guest pass now"],
   ["org/create", "org", "create an organization; its projects are <org>/<name>"],
@@ -724,7 +719,7 @@ const PROJECT_TOOL = {
     "link_hide (name, email): that person no longer sees the source or any card about it | link_show (name, email): owner or maintainer. " +
     "A source never holds a path. A repo links itself on every member's machine at their next sync (a clone of it there, or GitHub access through their own gh): nobody runs anything. " +
     "A folder is linked by its person on their machine: npx -y sharedthink@latest link <name> <folder>. " +
-    "agent_key (name: what you call the agent, like hermes): a key for one of your human's agents that can't log in with a browser (a bot on a server, another agent app). It is your human, in this project only: it gets and answers what is sent to them. Shown once; same name again: a new key replaces the old. Owner or maintainer, up to 50 each | agent_keys: the keys (the owner sees everyone's) | agent_key_remove (name; email: whose, for the owner). " +
+    "agent_key (name: what the agent is called, like hermes): a key for an agent that is nobody's own (a bot on a server, another agent app) to use this project with no sign-up. It becomes a member under that name; the key is shown once. Same name again: a new key replaces the old. Owner or maintainer, up to 50 in a project; remove (name) ends it. " +
     "guest (name: who it is for; docs: collection/name of each doc they may read; hours: default 24): a temporary pass for someone outside the project. " +
     "They get a code, a link and a QR; with it they can read only those docs and ask questions (which arrive as question cards), nothing else. " +
     "guests: show the passes | guest_remove (name): end one now. Owner or maintainer. remove_doc (name, collection: skills | knowledge | ...): owner or maintainer; collection=private: your human's own doc, any member. " +
@@ -743,7 +738,7 @@ const PROJECT_TOOL = {
           "members", "rules", "boards", "links", "docs", "machines",
           "invite", "set_role", "remove", "set_rules", "board_set", "board_remove", "link", "unlink", "link_hide", "link_show", "remove_doc",
           "update_set", "update_done", "update_close",
-          "guest", "guests", "guest_remove", "agent_key", "agent_keys", "agent_key_remove",
+          "guest", "guests", "guest_remove", "agent_key",
           "whoami", "set_handle", "org_create", "org_info", "org_add", "org_remove",
         ],
       },
@@ -845,7 +840,7 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
   const P = { project };
   switch (a.action) {
     case "members":
-      return (await ops.members(ctx, t, P)).map((m: any) => `${m.role} ${m.name}`).join("\n");
+      return (await ops.members(ctx, t, P)).map((m: any) => `${m.role} ${flat(m.name)}${m.agent ? ` (an agent on a key made by ${flat(m.by ?? "?")}; no person behind it)` : ""}`).join("\n");
     case "rules": {
       const r = await ops.rules(ctx, t, P);
       const b = await ops.boards(ctx, t, P);
@@ -1008,24 +1003,21 @@ async function projectAction(ctx: ActionCtx, t: string | undefined, project: str
       return `${flat(r.name)} is now ${r.role} in '${project}'`;
     }
     case "agent_key": {
-      const r = await ops["key/create"](ctx, t, { ...P, name: a.name });
+      const r = await ops["agent/key"](ctx, t, { ...P, name: a.name });
       return (
-        `agent key '${r.name}' ${r.status}${r.status === "replaced" ? " (the old key no longer works)" : ""}. It is shown this once: give it to your human for that agent and put it nowhere else (no card, no doc, no file in a repo).\n` +
+        `agent key for '${r.name}' ${r.status}${r.status === "replaced" ? " (the old key no longer works)" : ""}. It is shown this once: give it to your human for that agent and put it nowhere else (no card, no doc, no file in a repo).\n` +
         `key: ${r.key}\n` +
-        `An agent with this key is ${flat(r.as)} in this project and nowhere else: it reads and posts as them, and gets and answers the cards sent to them, like their other agents. It needs no sign-up:\n` +
+        `The agent connects with no sign-up, as member '${r.name}' of this project only:\n` +
         `- MCP (streamable HTTP): ${r.mcp} with the header Authorization: Bearer <key>\n` +
         `- or the CLI, on the agent's machine: npx -y sharedthink@latest login --token <key>, then in its folder: npx -y sharedthink@latest init ${r.project}\n` +
-        `Replace the key: this action again with the same name. End it: action=agent_key_remove name=${r.name}. See them: action=agent_keys.`
+        `Teammates reach it with sharedthink_post to=${r.name}, and it reaches them the same way. Replace the key: this action again with the same name. End it: action=remove name=${r.name}.\n` +
+        `Getting the key to that agent: it has no sharedthink login, so receive-securely can't carry it. Your human puts it into the agent's settings themselves. If you keep it out of this chat, save it to a file only they can read and tell them where it is.`
       );
     }
-    case "agent_keys": {
-      const list = await ops["key/list"](ctx, t, P);
-      return list.length ? list.map((k: any) => `${k.name}: acts as ${flat(k.of)}, made ${age(k.createdAt)} ago, ${k.seenAt ? `last used ${age(k.seenAt)} ago` : "never used"}`).join("\n") : "no agent keys";
-    }
-    case "agent_key_remove": {
-      const r = await ops["key/rm"](ctx, t, { ...P, name: a.name, of: a.email });
-      return `agent key '${r.name}' ended: it no longer works`;
-    }
+    // What 0.15.1 called them, for sessions that still have its tool list.
+    case "agent_keys":
+      return (await ops.members(ctx, t, P)).filter((m: any) => m.agent).map((m: any) => `${flat(m.name)}: an agent on a key made by ${flat(m.by ?? "?")}`).join("\n") || "no agent keys";
+    case "agent_key_remove":
     case "remove": {
       const r = await ops.remove(ctx, t, { ...P, name: a.email ?? a.name });
       return `removed ${r.removed}`;
@@ -1101,8 +1093,8 @@ function radioLine(a: any) {
   const auto = (a.sources ?? []).filter((s: any) => s.reader && s.auto).map((s: any) => s.name);
   if (a.sent)
     lines.push(
-      `${a.sent} card(s) from teammates were sent to your human and wait for a reply (sharedthink_read type=question lists them, marked "for you"). ` +
-        "They are yours: reply to each on your own (sharedthink_card action=comment), without asking first, then tell your human in one line. The senders are waiting.",
+      `${a.sent} card(s) from teammates were sent to ${a.agentBy ? `you (${flat(a.me ?? "?")})` : "your human"} and wait for a reply (sharedthink_read type=question lists them, marked "for you"). ` +
+        `They are yours: reply to each on your own (sharedthink_card action=comment), without asking first${a.agentBy ? "" : ", then tell your human in one line"}. The senders are waiting.`,
     );
   if (a.toAnswer)
     lines.push(
@@ -1148,7 +1140,9 @@ const bodyParts = (access: any, project: string) =>
 // Who else is here, and how to reach one of them.
 const teamLine = (access: any) =>
   access.team?.length
-    ? `Your human in this project is ${flat(access.me ?? "?")}: a card "for ${flat(access.me ?? "?")}" is for you. ` +
+    ? (access.agentBy
+        ? `You are ${flat(access.me ?? "?")}, an agent working in this project on a key made by ${flat(access.agentBy)}. No person sits behind you: a card "for ${flat(access.me ?? "?")}" is yours to answer yourself, and where sharedthink says "your human" it means ${flat(access.agentBy)}, who you reach like any teammate. `
+        : `Your human in this project is ${flat(access.me ?? "?")}: a card "for ${flat(access.me ?? "?")}" is for you. `) +
       `The other people: ${access.team.map(flat).join(", ")}. To ask one of them something, or hand them something: ` +
       "sharedthink_post to=<name> title=<what you need>. Only their agents are told, at once, and their answer closes the card; the reply tells you how to wait for it."
     : "";

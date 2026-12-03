@@ -161,3 +161,26 @@ export const setupNamespace = internalMutation({
     return { email, handle: a.handle ?? u.handle, org: a.org, orgId };
   },
 });
+
+// 0.15.1 made keys that acted as the person who made them. Each becomes what a key is now: an agent of its own name, a
+// member of that one project. The key itself keeps working. A name already taken in the project gets its maker's added.
+export const keysToAgents = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const done: string[] = [];
+    for (const t of await ctx.db.query("tokens").collect()) {
+      if (!t.key) continue;
+      const mems = await ctx.db.query("members").withIndex("by_project_user", (q) => q.eq("projectId", t.key!.projectId)).collect();
+      const names = new Set((await Promise.all(mems.map((m) => ctx.db.get(m.userId)))).map((u) => u?.name.toLowerCase()));
+      let name = t.key.name;
+      for (let i = 2; names.has(name); i++) name = `${t.key.name}-${i}`;
+      const id = await ctx.db.insert("users", { name, agent: { projectId: t.key.projectId, by: t.userId }, createdAt: t.createdAt });
+      await ctx.db.insert("members", { projectId: t.key.projectId, userId: id, role: "member" });
+      const row = await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", t.key!.projectId).eq("key", String(t._id))).unique();
+      if (row) await ctx.db.patch(row._id, { userId: id, name: undefined });
+      await ctx.db.patch(t._id, { userId: id, key: undefined });
+      done.push(name);
+    }
+    return done;
+  },
+});
