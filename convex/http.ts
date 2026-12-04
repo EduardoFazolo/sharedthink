@@ -42,7 +42,7 @@ const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_
 // The CLI version every machine runs. The texts in this file say sharedthink@latest; what goes out names this exact
 // version instead, so a new npm release reaches machines only when this line changes (and never by itself).
 // Applied to whole replies, after the rules version is computed: changing it doesn't tell sessions their rules changed.
-const CLI_PKG = "sharedthink@0.9.1";
+const CLI_PKG = "sharedthink@0.9.3";
 // The skill every project gets (see team.ts), as sync lists it and skill/get serves it.
 const teamSkill = () => ({ collection: "skills", name: TEAM_SKILL_NAME, hash: teamSkillHash(CLI_PKG), about: "ask a teammate, or stay reachable for them", by: "sharedthink", updatedAt: 0 });
 const utf8Base64 = (s: string) => btoa(Array.from(new TextEncoder().encode(s), (b) => String.fromCharCode(b)).join(""));
