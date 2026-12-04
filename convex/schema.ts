@@ -84,6 +84,7 @@ export default defineSchema({
     at: v.number(), // when it was last handed over
     n: v.optional(v.number()), // how many times
     seen: v.optional(v.number()), // when one of this person's agents opened the card
+    by: v.optional(v.string()), // the agent session that opened it first: the answer is that session's
     again: v.optional(v.boolean()), // handed over and never opened: the next listener gets it
   }).index("by_project_user", ["projectId", "userId"]),
 

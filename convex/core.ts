@@ -1524,6 +1524,7 @@ export const cardAction = internalMutation({
     action: v.string(),
     text: v.optional(v.string()),
     column: v.optional(v.string()),
+    session: v.optional(v.string()), // the agent session that calls, when it is one
   },
   handler: async (ctx, a) => {
     const user = await userFromToken(ctx, a.tokenHash);
@@ -1538,6 +1539,17 @@ export const cardAction = internalMutation({
     if (a.action === "comment") {
       if (src && !reader && c.authorId !== user._id) fail("forbidden", `only someone who has '${src.name}' (or whoever asked) can comment on this card`);
       const text = checkLong("comment", a.text ?? "", MAX_COMMENT);
+      // One answer from one person: a card sent to them is answered by the session of theirs that opened it first.
+      if (c.to === user._id && a.session) {
+        const h = (await ctx.db.query("heard").withIndex("by_project_user", (q) => q.eq("projectId", p._id).eq("userId", user._id)).collect()).find((x) => x.key === `ask:${c._id}`);
+        if (h?.by && h.by !== a.session && (h.seen ?? 0) > now - ANSWER_HOLD)
+          fail(
+            "conflict",
+            (c.commenters ?? []).some((x) => x.userId === user._id)
+              ? "not posted: another of your human's sessions already answered this card. Nothing more to do on it."
+              : "not posted: another of your human's sessions opened this card first and is answering it. Leave it to that session; nothing more to do on it.",
+          );
+      }
       // A reader's comment on a question about their source answers it, and so does the comment of the person it was sent to.
       const column = c.type === "question" && ((src && reader) || c.to === user._id) && isLive(b, c.column) ? b.done[0] : c.column;
       await ctx.db.patch(c._id, { ...(await addComment(ctx, c, user._id, text, now)), column, live: isLive(b, column), updatedAt: now });
@@ -2003,16 +2015,24 @@ export const handoverCheck = internalMutation({
 });
 
 // One of this person's agents opened the card (sharedthink_read id=...): whoever was handed it is on it.
+// How long the session that opened a card first keeps it: other sessions of the same person can't answer it meanwhile.
+const ANSWER_HOLD = 600_000;
 export const heardSeen = internalMutation({
-  args: { tokenHash: v.string(), project: v.string(), id: v.string() },
-  handler: async (ctx, { tokenHash, project, id }): Promise<null> => {
+  args: { tokenHash: v.string(), project: v.string(), id: v.string(), session: v.optional(v.string()) },
+  handler: async (ctx, { tokenHash, project, id, session }): Promise<null> => {
     const w = await watcherByHash(ctx, tokenHash, project);
     if (!w) return null;
     const rows = await heardRows(ctx, w);
-    for (const h of rows) if (h.key === `ask:${id}` && (!h.seen || h.again)) await ctx.db.patch(h._id, { seen: Date.now(), again: false });
-    // Their own card, opened with its replies (by `wait <card>` or by reading it): a listener need not tell them again.
     const cardId = ctx.db.normalizeId("cards", id);
     const c = cardId ? await ctx.db.get(cardId) : null;
+    // A card sent to this person: the session that opens it first is the one that answers it, whether a listener was
+    // handed it or the session found it on the board. Told is not enough: a second session answered anyway.
+    const had = rows.find((h) => h.key === `ask:${id}`);
+    if (had) {
+      if (!had.seen || had.again || (had.seen < Date.now() - ANSWER_HOLD && session)) await ctx.db.patch(had._id, { seen: Date.now(), again: false, by: session });
+    } else if (c && c.projectId === w.p._id && c.to === w.user._id && (c.live ?? true) && !(c.commenters ?? []).some((x) => x.userId === w.user._id))
+      await ctx.db.insert("heard", { projectId: w.p._id, userId: w.user._id, key: `ask:${id}`, at: Date.now(), n: 1, seen: Date.now(), by: session });
+    // Their own card, opened with its replies (by `wait <card>` or by reading it): a listener need not tell them again.
     if (c && c.projectId === w.p._id && c.authorId === w.user._id && (c.commentCount ?? 0) > 0) {
       const key = `answer:${c._id}:${c.commentCount}`;
       if (!rows.some((h) => h.key === key)) await ctx.db.insert("heard", { projectId: w.p._id, userId: w.user._id, key, at: Date.now(), n: 1, seen: Date.now() });

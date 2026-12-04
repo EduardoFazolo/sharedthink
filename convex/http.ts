@@ -37,7 +37,7 @@ function sinceTime(v: unknown): number | undefined {
   return at;
 }
 
-const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, rate_limited: 429 };
+const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, bad_request: 400, rate_limited: 429, conflict: 409 };
 
 // The CLI version every machine runs. The texts in this file say sharedthink@latest; what goes out names this exact
 // version instead, so a new npm release reaches machines only when this line changes (and never by itself).
@@ -204,7 +204,7 @@ const ops: Record<string, Op> = {
 
   read: async (ctx, t, b) => {
     // Opening one card tells the listener's handover that this person's agent is on it (see heard in core.ts). Never fails a read.
-    if (b.id) await ctx.runMutation(internal.core.heardSeen, { tokenHash: need(t), project: String(b.project), id: String(b.id) }).catch(() => null);
+    if (b.id) await ctx.runMutation(internal.core.heardSeen, { tokenHash: need(t), project: String(b.project), id: String(b.id), session: typeof b.session === "string" ? b.session : undefined }).catch(() => null);
     return ctx.runQuery(internal.core.readCards, {
       tokenHash: need(t),
       project: String(b.project),
@@ -241,6 +241,7 @@ const ops: Record<string, Op> = {
       action: String(b.action ?? ""),
       text: b.text ? String(b.text) : undefined,
       column: b.column ? String(b.column) : undefined,
+      session: typeof b.session === "string" ? b.session : undefined,
     }),
 
   boards: (ctx, t, b) => ctx.runQuery(internal.core.listBoards, { tokenHash: need(t), project: String(b.project) }),
@@ -816,8 +817,8 @@ function cardFull(c: any) {
     .join("\n");
 }
 
-async function readText(ctx: ActionCtx, t: string | undefined, project: string, a: any) {
-  const r = await ops.read(ctx, t, { project, ...a });
+async function readText(ctx: ActionCtx, t: string | undefined, project: string, a: any, sid?: string) {
+  const r = await ops.read(ctx, t, { project, ...a, session: sid });
   if (a.id) return `${DATA_NOTE}\n${cardFull(r.cards[0])}`;
   if (!r.cards.length) return a.query ? `Nothing matches '${a.query}'.` : a.since ? `Nothing changed since ${a.since}.` : "No cards.";
   return [DATA_NOTE, ...r.cards.map(cardLine), r.more ? `(${r.more} more: narrow with type, query or column)` : ""]
@@ -845,8 +846,8 @@ async function postText(ctx: ActionCtx, t: string | undefined, project: string, 
   );
 }
 
-async function cardText(ctx: ActionCtx, t: string | undefined, project: string, a: any) {
-  const r = await ops.card(ctx, t, { project, id: a.id, action: a.action, text: a.text, column: a.column });
+async function cardText(ctx: ActionCtx, t: string | undefined, project: string, a: any, sid?: string) {
+  const r = await ops.card(ctx, t, { project, id: a.id, action: a.action, text: a.text, column: a.column, session: sid });
   if (r.status === "plus_one" || r.status === "reopened") return `card ${r.id}: ${r.status} (x${r.count})`;
   return `card ${r.id}: ${r.status}, now in ${r.column}`;
 }
@@ -1203,14 +1204,14 @@ const fullText = (access: any, project: string) =>
   bodyParts(access, project).join("\n\n") +
   "]";
 
-async function callTool(ctx: ActionCtx, t: string | undefined, project: string, name: string, a: any): Promise<string> {
+async function callTool(ctx: ActionCtx, t: string | undefined, project: string, name: string, a: any, sid?: string): Promise<string> {
   switch (name) {
     case "sharedthink_read":
-      return readText(ctx, t, project, a);
+      return readText(ctx, t, project, a, sid);
     case "sharedthink_post":
       return postText(ctx, t, project, a);
     case "sharedthink_card":
-      return cardText(ctx, t, project, a);
+      return cardText(ctx, t, project, a, sid);
     case "sharedthink_project":
       return projectAction(ctx, t, project, a);
   }
@@ -1316,8 +1317,8 @@ async function mcp(ctx: ActionCtx, req: Request, msg: any): Promise<Response> {
       if (!access) return reply({ content: [{ type: "text", text: noAccess }], isError: true });
       try {
         const name = msg.params?.name;
-        let text = await callTool(ctx, t, project, name, msg.params?.arguments ?? {});
         const sid = scopedSid;
+        let text = await callTool(ctx, t, project, name, msg.params?.arguments ?? {}, sid || undefined);
         const act = name === "sharedthink_project" ? msg.params?.arguments?.action : "";
         // Calls that are themselves about the update: don't repeat it to the session that just handled it.
         const aboutUpdate = ["update_done", "update_set", "update_close"].includes(act);
