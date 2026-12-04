@@ -1488,7 +1488,7 @@ Repos and folders only some people can open (the project's sources):
 
 Live (the daemon, on from init; Node 22+):
   daemon                                whether it runs and what it watches. It syncs shared docs the moment they change
-                                        and tells your running agents about questions, answers and the owner's updates.
+                                        and tells your running agents about new board cards, direct cards, replies and updates.
                                         It never starts an agent or answers anything itself
   daemon attach                         for an agent that should get everything here (an orchestrator, or any agent
                                         without hooks): run it in the background. It exits when something arrives and
@@ -1496,7 +1496,7 @@ Live (the daemon, on from init; Node 22+):
                                         open, on any system: it starts the daemon if none is running
   daemon on | off | log                 start it (and at every login, on macOS, Linux and Windows), stop it and remove its
                                         hooks, see what it did
-  wait <card> [--timeout 30m]           exits the moment the card gets an answer, printing it (agents run it in the background)
+  wait <card|inbox> [--timeout 30m]     exits when the card gets an answer, or with 'inbox' when anything arrives for you
 
 Move a secret file (a .env) between machines:
   receive-securely [path] [--force]     on the machine that gets the file: shows a one-time code and waits
