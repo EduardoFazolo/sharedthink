@@ -474,7 +474,23 @@ export const getRules = internalQuery({
   handler: async (ctx, { tokenHash, project }) => {
     const user = await userFromToken(ctx, tokenHash);
     const { project: p, member } = await membership(ctx, user, project);
-    return { project: p.slug, role: member.role, rules: p.rules, reachable: !!p.reachable };
+    return { project: p.slug, role: member.role, rules: p.rules, reachable: !!p.reachable, mine: { here: member.mine ?? "", everywhere: user.mine ?? "" } };
+  },
+});
+
+// A person's own rules for their own agents (my_rules): for this project, or everywhere. Only their agents get them, and
+// no action shows them to anyone else. Empty text removes them.
+const MAX_MINE = 2000;
+export const setMine = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), text: v.string(), everywhere: v.boolean() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { member } = await membership(ctx, user, a.project);
+    const text = a.text.trim();
+    if (text.length > MAX_MINE) fail("bad_request", `keep your own rules under ${MAX_MINE} chars: your agents load them every session`);
+    if (a.everywhere) await ctx.db.patch(user._id, { mine: text || undefined });
+    else await ctx.db.patch(member._id, { mine: text || undefined });
+    return { here: a.everywhere ? member.mine ?? "" : text, everywhere: a.everywhere ? text : user.mine ?? "" };
   },
 });
 
@@ -531,6 +547,7 @@ export const rulesForMcp = internalQuery({
     }
     return {
       rules: p.rules,
+      mine: { here: m.mine ?? "", everywhere: user.mine ?? "" },
       reachable: !!p.reachable,
       boards: boards.map(boardInfo),
       role: m.role,

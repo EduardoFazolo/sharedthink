@@ -11,6 +11,7 @@ export default defineSchema({
     disabled: v.optional(v.boolean()), // set by admin:revokeUser so the user cannot log back in
     // An agent with a key instead of a login: a member of this one project, made by one of its owners or maintainers.
     agent: v.optional(v.object({ projectId: v.id("projects"), by: v.id("users") })),
+    mine: v.optional(v.string()), // this person's own rules for their agents, in every project (my_rules everywhere)
     createdAt: v.number(),
   })
     .index("by_name", ["name"])
@@ -92,6 +93,7 @@ export default defineSchema({
     projectId: v.id("projects"),
     userId: v.id("users"),
     role: v.union(v.literal("owner"), v.literal("maintainer"), v.literal("member")),
+    mine: v.optional(v.string()), // this person's own rules for their agents in this project (my_rules): nobody else sees them
   })
     .index("by_project_user", ["projectId", "userId"])
     .index("by_user", ["userId"]),
