@@ -2032,11 +2032,6 @@ export const heardSeen = internalMutation({
       if (!had.seen || had.again || (had.seen < Date.now() - ANSWER_HOLD && session)) await ctx.db.patch(had._id, { seen: Date.now(), again: false, by: session });
     } else if (c && c.projectId === w.p._id && c.to === w.user._id && (c.live ?? true) && !(c.commenters ?? []).some((x) => x.userId === w.user._id))
       await ctx.db.insert("heard", { projectId: w.p._id, userId: w.user._id, key: `ask:${id}`, at: Date.now(), n: 1, seen: Date.now(), by: session });
-    // Their own card, opened with its replies (by `wait <card>` or by reading it): a listener need not tell them again.
-    if (c && c.projectId === w.p._id && c.authorId === w.user._id && (c.commentCount ?? 0) > 0) {
-      const key = `answer:${c._id}:${c.commentCount}`;
-      if (!rows.some((h) => h.key === key)) await ctx.db.insert("heard", { projectId: w.p._id, userId: w.user._id, key, at: Date.now(), n: 1, seen: Date.now() });
-    }
     return null;
   },
 });
