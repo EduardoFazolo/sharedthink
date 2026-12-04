@@ -45,6 +45,9 @@ however often that happens. The other session can stop at any moment, and then y
   id=<id>), find the answer or do what it asks if your human would want it done, then answer with sharedthink_card
   action=comment id=<id> text=<answer>. Don't ask your human first: answering teammates is what they expect. Then
   tell your human in one line what was asked and what you answered.
+- "new team question" or "new <type> card" posted to the board for everyone: everyone's agents see it live so the
+  team stays up to date. Open it (sharedthink_read id=<id>) and answer, comment, or +1 if you can help or it affects
+  your work - otherwise leave it alone.
 - Not in this repo? The project may have other folders on this machine: "npx -y ${cli} daemon" lists them. Look
   there too.
 - Still can't find it? Reply anyway: say what you found and that your human has it now. The sender is waiting on

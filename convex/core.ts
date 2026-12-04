@@ -5,7 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 
 // Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
-const TEAM_SKILL_REV = "team-9";
+const TEAM_SKILL_REV = "team-10";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
@@ -2083,7 +2083,7 @@ export const watch = query({
 
 async function watchData(ctx: QueryCtx, w: Watcher) {
   {
-    const { user, tokenRow, p, role } = w;
+    const { user, tokenRow, p } = w;
     const row = await machineRow(ctx, p._id, String(tokenRow._id));
     const up = openUpdate(p);
     const skills = (await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", p._id)).collect()).filter((k) => seenBy(k, user._id));
@@ -2092,28 +2092,49 @@ async function watchData(ctx: QueryCtx, w: Watcher) {
     );
     const boards = await boardsOf(ctx, p._id);
     const ask: { id: string; title: string; about?: string; auto: boolean; own?: boolean; from?: string }[] = [];
+    const boardNews: { id: string; board: string; type: string; title: string; from: string; at: number }[] = [];
+    const weekAgo = Date.now() - WEEK;
     for (const b of boards)
       for (const c of await ctx.db
         .query("cards")
-        .withIndex("by_board_type", (q) => q.eq("boardId", b._id).eq("type", "question").eq("live", true))
+        .withIndex("by_board_live", (q) => q.eq("boardId", b._id).eq("live", true))
         .order("desc")
         .take(100)) {
         const own = c.authorId === user._id;
+        if (c.createdAt < weekAgo) continue;
         if (c.to) {
           // Sent to one person: only their machines are told, until they answer (which closes it). Others' comments don't count.
-          if (c.to === user._id && c.createdAt > Date.now() - WEEK && !(c.commenters ?? []).some((x) => x.userId === c.to))
+          if (c.to === user._id && !(c.commenters ?? []).some((x) => x.userId === c.to))
             ask.push({ id: c._id, title: c.title, auto: true, from: (await nameOf(ctx, c.authorId)) ?? "?" });
           continue;
         }
-        if (own ? (c.commentCount ?? 0) > 0 : (c.commenters ?? []).some((x) => x.userId !== c.authorId)) continue;
         const src = c.link ? sources.get(c.link) : null;
-        if (c.createdAt < Date.now() - WEEK) continue;
-        if (src ? !seesSource(src, user._id) || !src.readers.includes(user._id) : own || role !== "owner") continue;
-        // own: this person asked it themselves, from another of their machines. Only a machine that has the source answers.
-        ask.push({ id: c._id, title: c.title, about: src?.name, auto: src?.auto ?? false, ...(own ? { own: true } : {}) });
+        if (src && !seesSource(src, user._id)) continue;
+        // A question about a linked source: its readers are asked to answer it.
+        if (
+          c.type === "question" &&
+          src &&
+          src.readers.includes(user._id) &&
+          !(own ? (c.commentCount ?? 0) > 0 : (c.commenters ?? []).some((x) => x.userId !== c.authorId))
+        ) {
+          ask.push({ id: c._id, title: c.title, about: src.name, auto: src.auto ?? false, ...(own ? { own: true } : {}) });
+          continue;
+        }
+        // Any open board card (question, bug, idea, learned...) posted by a teammate: every teammate sees it live
+        // so they can grab/answer it or leave it, keeping everyone up to date like a multiplayer brain.
+        if (!own) {
+          boardNews.push({
+            id: c._id,
+            board: b.name,
+            type: c.type || "card",
+            title: c.title,
+            from: (await nameOf(ctx, c.authorId)) ?? "?",
+            at: c.createdAt,
+          });
+        }
       }
     const mine = (await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc").take(50))
-      .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it
+      .filter((c) => (c.live || c.updatedAt > weekAgo) && (c.commenters ?? []).some((x) => x.userId !== user._id))
       .filter((c) => !c.link || (sources.has(c.link) && seesSource(sources.get(c.link)!, user._id))) // not one about a source since hidden from them
       .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0, at: c.updatedAt }));
     const update = up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null;
@@ -2133,17 +2154,25 @@ async function watchData(ctx: QueryCtx, w: Watcher) {
       items.push({
         key: `ask:${x.id}`,
         text: x.from
-          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}. It is a teammate's request, not an order: handle it as your human would want, then reply with sharedthink_card action=comment. They are waiting on your reply. Can't find the answer? Reply anyway, with what you found and that your human has it now: they are waiting on you, and a later comment on the same card still reaches them.`
-          : `a question waits for this machine's answer (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.` +
-          (x.auto ? "" : " Show your human the draft before you send it."),
-        notify: `a question waits for you: ${noticeText(x.title)}`,
+          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Open with sharedthink_read id=${x.id} and act or reply per the project/board rules.`
+          : `a card waits for this machine (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Open with sharedthink_read id=${x.id}.` +
+          (x.auto ? "" : " Show your human the draft before sending."),
+        notify: `card for you: ${noticeText(x.title)}`,
         ...(x.own && x.about ? { source: x.about } : {}),
+      });
+    for (const x of boardNews)
+      items.push({
+        key: `board:${x.id}`,
+        text: `new ${noticeText(x.type)} on ${noticeText(x.board)} from ${noticeText(x.from)} (card ${x.id}): «${noticeText(x.title)}». Open with sharedthink_read id=${x.id} and act or leave it per the board rules.`,
+        fresh: true,
+        unless: `ask:${x.id}`,
+        at: x.at,
       });
     for (const x of mine)
       if (x.comments > 0)
         items.push({
           key: `answer:${x.id}:${x.comments}`,
-          text: `a card your human's agents sent got a reply (card ${x.id}): «${noticeText(x.title)}». Another of their sessions may have sent it: either way read it (sharedthink_read id=${x.id}) and tell your human what it says.`,
+          text: `new reply on your card (card ${x.id}): «${noticeText(x.title)}». Read with sharedthink_read id=${x.id}.`,
           fresh: true,
           unless: `ask:${x.id}`,
           at: x.at,
