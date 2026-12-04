@@ -27,16 +27,17 @@ yet, the connection may still be opening: look them up by name and try again.
 
 Run this in the background, from the repo root:
 
-    npx -y ${cli} daemon attach --timeout 25m
+    npx -y ${cli} wait inbox --timeout 25m
 
-It exits the moment something arrives for this machine and prints it. Handle what it printed, then run the same
+It exits the moment something arrives for your human and prints it. Handle what it printed, then run the same
 command again, --timeout included. It also exits when the time is up with nothing arrived, or your tool may stop it:
 either way run it again right away, saying nothing to your human. You are deaf from the moment it ends until you
 run it again. Keep doing that until your human is back or tells you to stop. Saying "I'll be here" without running
 it means you hear nothing.
 
-If it ends within seconds with an error that names EPERM or a rename (Windows), another session on this machine was
-starting its listener at that same instant. Nothing is broken: run it again, up to three times a few seconds apart.
+Several of your human's sessions may listen at once, on one machine or many: each thing that arrives goes to one of
+them. If yours ends saying another session was handed it, nothing is wrong and that card is not yours: run it again,
+however often that happens. The other session can stop at any moment, and then you are the one who hears.
 
 ## When something arrives
 

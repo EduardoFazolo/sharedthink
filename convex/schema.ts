@@ -52,6 +52,7 @@ export default defineSchema({
     orgId: v.optional(v.id("orgs")),
     rules: v.string(),
     update: v.optional(v.object({ n: v.number(), text: v.string(), at: v.number(), by: v.id("users"), closedAt: v.optional(v.number()) })),
+    reachable: v.optional(v.boolean()), // the owner wants this project's agents to listen for teammates after their work
     ping: v.optional(v.number()), // when the machines report last asked every daemon to answer (see core.pingDaemons)
     createdAt: v.number(),
   })
@@ -74,6 +75,17 @@ export default defineSchema({
     done: v.optional(v.number()), // the last update (n) this machine confirmed
     doneAt: v.optional(v.number()),
   }).index("by_project_key", ["projectId", "key"]),
+
+  // What a person's listening sessions (`sharedthink wait inbox`) were already handed, so each thing goes to one of them, once.
+  heard: defineTable({
+    projectId: v.id("projects"),
+    userId: v.id("users"),
+    key: v.string(),
+    at: v.number(), // when it was last handed over
+    n: v.optional(v.number()), // how many times
+    seen: v.optional(v.number()), // when one of this person's agents opened the card
+    again: v.optional(v.boolean()), // handed over and never opened: the next listener gets it
+  }).index("by_project_user", ["projectId", "userId"]),
 
   members: defineTable({
     projectId: v.id("projects"),

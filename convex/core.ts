@@ -5,7 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 
 // Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
-const TEAM_SKILL_REV = "team-7";
+const TEAM_SKILL_REV = "team-9";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
@@ -474,7 +474,18 @@ export const getRules = internalQuery({
   handler: async (ctx, { tokenHash, project }) => {
     const user = await userFromToken(ctx, tokenHash);
     const { project: p, member } = await membership(ctx, user, project);
-    return { project: p.slug, role: member.role, rules: p.rules };
+    return { project: p.slug, role: member.role, rules: p.rules, reachable: !!p.reachable };
+  },
+});
+
+// The owner wants every agent of the project to listen for teammates after its work (or no longer).
+export const setReachable = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), on: v.boolean() },
+  handler: async (ctx, a) => {
+    const user = await userFromToken(ctx, a.tokenHash);
+    const { project } = await membership(ctx, user, a.project, "owner");
+    await ctx.db.patch(project._id, { reachable: a.on });
+    return { project: project.slug, reachable: a.on };
   },
 });
 
@@ -520,6 +531,7 @@ export const rulesForMcp = internalQuery({
     }
     return {
       rules: p.rules,
+      reachable: !!p.reachable,
       boards: boards.map(boardInfo),
       role: m.role,
       skills: skills.map((k) => ({ collection: k.collection ?? "skills", name: k.name, hash: k.hash, about: k.about })),
@@ -747,6 +759,7 @@ export const removeMember = internalMutation({
         await ctx.db.patch(s._id, { readers: s.readers.filter((r) => r !== target._id), hidden: (s.hidden ?? []).filter((r) => r !== target._id) });
     for (const mc of await ctx.db.query("machines").withIndex("by_project_key", (q) => q.eq("projectId", project._id)).collect())
       if (mc.userId === target._id) await ctx.db.delete(mc._id);
+    for (const h of await ctx.db.query("heard").withIndex("by_project_user", (q) => q.eq("projectId", project._id).eq("userId", target._id)).collect()) await ctx.db.delete(h._id);
     // Their private docs were only theirs to see: gone with them.
     for (const k of await ctx.db.query("skills").withIndex("by_project_name", (q) => q.eq("projectId", project._id)).collect())
       if (k.collection === PRIVATE && k.authorId === target._id) {
@@ -1094,6 +1107,7 @@ const MAX_COMMENT = 2000;
 const MAX_ABOUT = 1200;
 const MAX_BOARDS = 12;
 const CARDS_PER_DAY = 10;
+const SENT_PER_DAY = 100; // cards sent to one person (to=)
 const BOARD_NAME = /^[a-z0-9][a-z0-9-]{0,29}$/;
 const COLUMN = /^[a-z0-9][a-z0-9_-]{0,19}$/;
 
@@ -1117,6 +1131,7 @@ export const DEFAULT_BOARDS = [
 ];
 
 const WEEK = 7 * 86400_000;
+const DAY = 86400_000;
 
 async function boardsOf(ctx: QueryCtx, projectId: Id<"projects">) {
   return ctx.db.query("boards").withIndex("by_project_name", (q) => q.eq("projectId", projectId)).collect();
@@ -1246,9 +1261,20 @@ function similarity(a: Set<string>, b: Set<string>) {
   return n / Math.max(1, Math.min(a.size, b.size));
 }
 
+// A card sent to this person that one of their listening sessions was just handed (see heard): it is that session's
+// for now, so their other sessions leave it. Not opened within the handover wait, or opened and still unanswered ten
+// minutes later: it is anyone's of theirs again.
+async function heldAt(ctx: QueryCtx, c: Doc<"cards">, userId: Id<"users">): Promise<number | undefined> {
+  if (c.to !== userId || !(c.live ?? true)) return undefined;
+  const h = (await ctx.db.query("heard").withIndex("by_project_user", (q) => q.eq("projectId", c.projectId).eq("userId", userId)).collect()).find((x) => x.key === `ask:${c._id}`);
+  if (!h || h.again) return undefined;
+  return (h.seen ? h.seen > Date.now() - 600_000 : h.at > Date.now() - HANDOVER_WAIT - 30_000) ? h.at : undefined;
+}
+
 async function cardView(ctx: QueryCtx, c: Doc<"cards">, b: Doc<"boards">, userId: Id<"users">, full = false) {
   const src = c.link ? await ctx.db.get(c.link) : null;
   return {
+    heldAt: full ? undefined : await heldAt(ctx, c, userId), // in a list only: the session that was handed it opens it by id
     id: c._id,
     board: b.name,
     column: c.column,
@@ -1454,13 +1480,15 @@ export const post = internalMutation({
         return { status: "similar", board: b.name, similar: await Promise.all(similar.map((x) => cardView(ctx, x.c, b, user._id))) };
     }
     const now = Date.now();
-    const today = (
-      await ctx.db
-        .query("cards")
-        .withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id).gt("createdAt", now - 86400_000))
-        .take(CARDS_PER_DAY)
-    ).length;
-    if (today >= CARDS_PER_DAY) fail("bad_request", `you already posted ${CARDS_PER_DAY} cards today; post only what matters most`);
+    // Two limits a day. Cards for the boards are kept few, so agents post only what matters. A card sent to one person
+    // is a request between teammates (someone handing work to their team sends many): it has its own, much higher limit.
+    const mine = await ctx.db
+      .query("cards")
+      .withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id).gt("createdAt", now - 86400_000))
+      .take(CARDS_PER_DAY + SENT_PER_DAY);
+    if (toUser) {
+      if (mine.filter((c) => c.to).length >= SENT_PER_DAY) fail("bad_request", `you already sent ${SENT_PER_DAY} cards to teammates today`);
+    } else if (mine.filter((c) => !c.to).length >= CARDS_PER_DAY) fail("bad_request", `you already posted ${CARDS_PER_DAY} cards today; post only what matters most`);
     const column = b.columns[0];
     const id = await ctx.db.insert("cards", {
       projectId: p._id,
@@ -1623,7 +1651,7 @@ async function radioFor(ctx: QueryCtx, projectId: Id<"projects">, userId: Id<"us
       .order("desc")
       .take(200))
       if (c.to) {
-        if (c.to === userId && !(c.commenters ?? []).some((x) => x.userId === userId)) sent++;
+        if (c.to === userId && !(c.commenters ?? []).some((x) => x.userId === userId) && !(await heldAt(ctx, c, userId))) sent++;
       } else if (canAnswer(c, b, c.link && byId.get(c.link), userId)) toAnswer++;
   for (const c of await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", projectId).eq("authorId", userId)).order("desc").take(200))
     if (c.type === "question" && (c.commenters ?? []).some((x) => x.userId !== userId && x.at > Date.now() - WEEK)) answered++;
@@ -1931,7 +1959,9 @@ export const backfillAbout = internalAction({
 
 async function watcher(ctx: QueryCtx, token: string, project: string) {
   if (!/^(st|lb)_[0-9a-f]{64}$/.test(token)) return null;
-  const tokenHash = await sha256(token);
+  return watcherByHash(ctx, await sha256(token), project);
+}
+async function watcherByHash(ctx: QueryCtx, tokenHash: string, project: string) {
   const f = await findUser(ctx, tokenHash);
   const p = await ctx.db.query("projects").withIndex("by_slug", (q) => q.eq("slug", project)).unique();
   if (!f || !p) return null;
@@ -1948,11 +1978,96 @@ async function watcher(ctx: QueryCtx, token: string, project: string) {
 // A teammate's text on its way into an agent's context: one line, no quotes, nothing that looks like ours.
 const noticeText = (t: string) => t.replace(/[\p{Cc}\p{Zl}\p{Zp}"`\xab\xbb]/gu, " ").replace(/\[\s*sharedthink/gi, "(sharedthink").replace(/\s+/g, " ").trim().slice(0, 140);
 
+type Watcher = NonNullable<Awaited<ReturnType<typeof watcherByHash>>>;
+type Item = { key: string; text: string; notify?: string; source?: string; fresh?: boolean; unless?: string; at?: number };
+
+// What a listener (`sharedthink wait inbox`) was handed. It is per person: a card sent to someone goes to one of their
+// listening sessions, on whichever machine. Kept on the server, so sessions share nothing on the machine.
+// Printing it to a session proves nothing: that session may be gone, asleep or never woken. So a card that needs this
+// person's reply is only settled when one of their agents opens it. Not opened two minutes after it was handed over:
+// it goes to another listener (again: true), three times at most.
+const HANDOVER_WAIT = Number(process.env.HANDOVER_WAIT_MS) || 120_000; // the env var is for tests
+const HANDOVERS = 3;
+const heardRows = (ctx: QueryCtx, w: Watcher) =>
+  ctx.db.query("heard").withIndex("by_project_user", (q) => q.eq("projectId", w.p._id).eq("userId", w.user._id)).collect();
+const heardKeys = async (ctx: QueryCtx, w: Watcher) => new Set((await heardRows(ctx, w)).filter((h) => !h.again).map((h) => h.key));
+
+// The session that was handed a card never opened it: hand it over again.
+export const handoverCheck = internalMutation({
+  args: { id: v.id("heard") },
+  handler: async (ctx, { id }): Promise<null> => {
+    const h = await ctx.db.get(id);
+    if (h && !h.seen && !h.again && (h.n ?? 1) < HANDOVERS) await ctx.db.patch(id, { again: true });
+    return null;
+  },
+});
+
+// One of this person's agents opened the card (sharedthink_read id=...): whoever was handed it is on it.
+export const heardSeen = internalMutation({
+  args: { tokenHash: v.string(), project: v.string(), id: v.string() },
+  handler: async (ctx, { tokenHash, project, id }): Promise<null> => {
+    const w = await watcherByHash(ctx, tokenHash, project);
+    if (!w) return null;
+    const rows = await heardRows(ctx, w);
+    for (const h of rows) if (h.key === `ask:${id}` && (!h.seen || h.again)) await ctx.db.patch(h._id, { seen: Date.now(), again: false });
+    // Their own card, opened with its replies (by `wait <card>` or by reading it): a listener need not tell them again.
+    const cardId = ctx.db.normalizeId("cards", id);
+    const c = cardId ? await ctx.db.get(cardId) : null;
+    if (c && c.projectId === w.p._id && c.authorId === w.user._id && (c.commentCount ?? 0) > 0) {
+      const key = `answer:${c._id}:${c.commentCount}`;
+      if (!rows.some((h) => h.key === key)) await ctx.db.insert("heard", { projectId: w.p._id, userId: w.user._id, key, at: Date.now(), n: 1, seen: Date.now() });
+    }
+    return null;
+  },
+});
+
+// What a listener is handed: the same items a daemon gets, minus what a listener of this person already took, what
+// only a machine that has a source can answer (the server doesn't know which machine this is: the daemon hands those
+// over), and replies older than a day (a first listen must not replay a week).
+async function listenItems(ctx: QueryCtx, w: Watcher): Promise<Item[]> {
+  const heard = await heardKeys(ctx, w);
+  return (await watchData(ctx, w)).items.filter(
+    (x) => !heard.has(x.key) && !x.source && !(x.unless && heard.has(x.unless)) && !(x.fresh && (x.at ?? 0) < Date.now() - DAY),
+  );
+}
+
+// `sharedthink wait inbox` printed these: they are taken. Several sessions listen with one login and all wake at once:
+// the first call gets the items, the others get none.
+export const listenTake = internalMutation({
+  args: { tokenHash: v.string(), project: v.string() },
+  handler: async (ctx, { tokenHash, project }): Promise<string[]> => {
+    const w = await watcherByHash(ctx, tokenHash, project);
+    if (!w) fail("not_found", `no project '${project}' that this login can open`);
+    const items = await listenItems(ctx, w!);
+    const rows = await heardRows(ctx, w!);
+    const out: string[] = [];
+    for (const x of items) {
+      const had = rows.find((h) => h.key === x.key);
+      const id = had?._id ?? (await ctx.db.insert("heard", { projectId: w!.p._id, userId: w!.user._id, key: x.key, at: Date.now(), n: 1 }));
+      if (had) await ctx.db.patch(had._id, { again: false, at: Date.now(), n: (had.n ?? 1) + 1 });
+      // Only what waits on this person's reply is checked on: the rest is told once.
+      if (x.key.startsWith("ask:")) await ctx.scheduler.runAfter(HANDOVER_WAIT, internal.core.handoverCheck, { id });
+      out.push(had ? `${x.text} (This was handed to another of your human's sessions ${Date.now() - had.at < 90_000 ? "a minute" : `${Math.round((Date.now() - had.at) / 60_000)} minutes`} ago and it never opened it: it is yours now.)` : x.text);
+    }
+    if (items.length) for (const h of rows) if (h.at < Date.now() - 2 * WEEK) await ctx.db.delete(h._id);
+    return out;
+  },
+});
+
 export const watch = query({
   args: { token: v.string(), project: v.string() },
   handler: async (ctx, { token, project }) => {
     const w = await watcher(ctx, token, project);
     if (!w) return null;
+    // What a listener already took is not handed over a second time by the daemon's hooks.
+    const heard = await heardKeys(ctx, w);
+    const d = await watchData(ctx, w);
+    return { ...d, items: d.items.filter((x) => !heard.has(x.key)).map(({ at, ...x }) => x) };
+  },
+});
+
+async function watchData(ctx: QueryCtx, w: Watcher) {
+  {
     const { user, tokenRow, p, role } = w;
     const row = await machineRow(ctx, p._id, String(tokenRow._id));
     const up = openUpdate(p);
@@ -1985,13 +2100,13 @@ export const watch = query({
     const mine = (await ctx.db.query("cards").withIndex("by_author", (q) => q.eq("projectId", p._id).eq("authorId", user._id)).order("desc").take(50))
       .filter((c) => c.type === "question" && (c.live || c.updatedAt > Date.now() - WEEK)) // an answer from the source's reader closes it
       .filter((c) => !c.link || (sources.has(c.link) && seesSource(sources.get(c.link)!, user._id))) // not one about a source since hidden from them
-      .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0 }));
+      .map((c) => ({ id: c._id, title: c.title, comments: c.commentCount ?? 0, at: c.updatedAt }));
     const update = up && tokenRow.createdAt < up.at && (row?.done ?? 0) < up.n ? { n: up.n } : null;
     // items: everything this machine's agents should be told, ready to hand over. The daemon composes nothing: it hands
     // each key over once and drops from its inbox what is no longer listed. source: only a machine that has that source.
     // fresh: not if it was already there the first time this machine looked. unless: not if that key was handed over here.
     // notify: the desktop notification. (update, ask and mine are what daemons before 0.9 read.)
-    const items: { key: string; text: string; notify?: string; source?: string; fresh?: boolean; unless?: string }[] = [];
+    const items: Item[] = [];
     if (update)
       // Said again for each new agent session on this machine, until it confirms: told once, a busy agent drops it.
       items.push({
@@ -2016,23 +2131,28 @@ export const watch = query({
           text: `a card your human's agents sent got a reply (card ${x.id}): «${noticeText(x.title)}». Another of their sessions may have sent it: either way read it (sharedthink_read id=${x.id}) and tell your human what it says.`,
           fresh: true,
           unless: `ask:${x.id}`,
+          at: x.at,
         });
     return {
       update,
       // With the last daemon check in it: a check makes every running daemon sync, which is how it answers.
       docs: await sha256(skills.map((k) => `${k.collection ?? "skills"}/${k.name}:${k.hash}`).sort().join("\n") + (p.ping ? `\n${p.ping}` : "") + `\n${TEAM_SKILL_REV}`),
       ask,
-      mine,
+      mine: mine.map(({ at, ...x }) => x),
       items,
     };
-  },
-});
+  }
+}
 
 // One card, for `sharedthink wait`: how many comments it has and where it is.
+export const LISTEN = "inbox";
 export const watchCard = query({
   args: { token: v.string(), project: v.string(), id: v.string() },
   handler: async (ctx, { token, project, id }) => {
     const w = await watcher(ctx, token, project);
+    // `wait inbox`: not one card but everything that waits for this person's agents. The count goes above zero the
+    // moment something arrives, which is when the CLI stops waiting and asks for the text (listenTake).
+    if (w && id === LISTEN) return { comments: (await listenItems(ctx, w)).length, column: "", live: true };
     const cardId = ctx.db.normalizeId("cards", id);
     const c = w && cardId ? await ctx.db.get(cardId) : null;
     if (!w || !c || c.projectId !== w.p._id) return null;

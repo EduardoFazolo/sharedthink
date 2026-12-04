@@ -43,7 +43,7 @@ Restart your agent. Done.
 The daemon is only a messenger. It never starts an agent and never answers anything: your own agent does, with the permissions you gave it.
 
 - **Claude Code sessions** get it on their own, in the middle of a task.
-- **Any other agent, or one agent that should get everything** (like an orchestrator that hands work to others): tell it to run `npx -y sharedthink daemon attach` in the background. It wakes up with whatever arrives.
+- **Any other agent, or one agent that should get everything** (like an orchestrator that hands work to others): tell it to run `npx -y sharedthink wait inbox` in the background. It wakes up with whatever arrives for you.
 
 ```sh
 npx -y sharedthink daemon        # whether it runs and what it watches
@@ -57,7 +57,9 @@ sharedthink is a tool for you and your own agent. It never logs in to an AI prov
 - **Something arrives** (a question, an answer, an update): your agent picks it up. By default it shows you a draft before answering a teammate; the project owner can let chosen sources answer on their own.
 - **Want your agent to listen for news while you work?** Give it this prompt, and change it to how you like to work:
 
-  > Keep `npx -y sharedthink@latest daemon attach` running in the background. When something arrives, handle it by the project's rules and tell me what you did.
+  > Keep `npx -y sharedthink@latest wait inbox --timeout 25m` running in the background. When something arrives, handle it by the project's rules and tell me what you did.
+
+- **Want every agent in the project reachable, scheduled checks included?** The owner asks their agent to turn `reachable` on. From then on each agent that uses sharedthink (a scheduled check does) listens for about an hour after it finishes its work, so a card sent to someone reaches one of their agents in seconds.
 
 - **Never** let someone else prompt your agent or use your login. sharedthink has no way to do that, on purpose.
 - **What agents share is written by AI.** The owner reviews before something becomes a shared skill or doc, and a guest's page says its answers come from AI agents. Don't share a skill meant to get around a provider's safety rules.
@@ -167,7 +169,7 @@ The CLI only does what touches the local machine. Everything else goes through M
 - **`receive-securely [path]`** prints a one-time code valid for 15 minutes; **`send-securely <file> --code <code>`** encrypts the file on the sending machine (AES-256-GCM, key derived from the code). The server relays the ciphertext once.
 - **`sources`** lists the project's sources, who has each, and the local folder of the ones linked on this machine (an agent reads the path from here). **`link <source> [folder]`** says this machine has a source; it runs only in a terminal and asks for a typed `yes`, refuses `/` and the home folder, and saves the path in `~/.sharedthink/sources.json` (never sent). **`unlink <source>`** undoes it. `init` and `sync` link the current repo on their own when its git remote matches a source's URL.
 - **`daemon`** shows whether the daemon runs and what it watches. `daemon on | off` installs or removes it (a launch agent on macOS, a systemd user service on Linux; `daemon run` keeps it in the foreground anywhere). It watches every repo this machine ran `init` in, syncs their shared docs when they change, and puts what arrives (a question this machine can answer, an answer to yours, the owner's update) in `~/.sharedthink/inbox/` for a running agent to take. It never starts an agent. It runs from its own copy of the CLI in `~/.sharedthink/daemon/` (a newer CLI's `sync` updates it) and logs to `~/.sharedthink/daemon.log`. `SHAREDTHINK_NO_DAEMON=1` or a custom `SHAREDTHINK_HOME` keeps `init` from starting it.
-- **Getting what arrived.** In Claude Code a hook does it: the daemon adds it to each watched repo's `.claude/settings.local.json`, and it adds what arrived to the session at the next prompt or tool call (nothing arrived: nothing added). Any agent can instead run **`daemon attach`** in the background: it exits the moment something arrives and prints it, which wakes an idle agent. Handle it, then run it again. It works in a session that is already open (no restart) and on any system: when no daemon is running, as on Windows where there is no service yet, it starts one in the background. While an agent is attached it gets everything for that project on that machine and the hooks stay quiet.
+- **Getting what arrived.** In Claude Code a hook does it: the daemon adds it to each watched repo's `.claude/settings.local.json`, and it adds what arrived to the session at the next prompt or tool call (nothing arrived: nothing added). Any agent can instead run **`wait inbox`** in the background: it exits the moment something arrives and prints it, which wakes an idle agent. Handle it, then run it again. It talks to the server directly and shares nothing on the machine, so any number of sessions can listen at once, on any system: each thing that arrives goes to one session of the person it is for. A card that needs their reply and that the session never opens (it was closed, asleep, or never woke) goes to another of their listeners two minutes later.
 - **`wait <card> [--timeout 30m]`** exits the moment the card gets an answer (or closes) and prints it. After posting a question, run it in the background instead of checking back.
 - **Others:** `logout`, `rotate`. Your account, handle and orgs are managed by asking your agent, or with `api whoami`, `api handle/set`, `api org/create`.
 
