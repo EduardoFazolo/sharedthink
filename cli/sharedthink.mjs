@@ -26,11 +26,18 @@ const HOME = process.env.SHAREDTHINK_HOME || path.join(os.homedir(), ".sharedthi
 const CONFIG = path.join(HOME, "config.json");
 const LINK_FILE = ".sharedthink.json";
 
+// Windows refuses to open or replace a file at the instant another process is replacing it (two sessions attaching,
+// the daemon writing the inbox). That passes in milliseconds: wait and try again instead of failing.
+const BUSY = process.platform === "win32" ? ["EPERM", "EBUSY", "EACCES"] : [];
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const readJson = (f, d = null) => {
-  try {
-    return JSON.parse(fs.readFileSync(f, "utf8"));
-  } catch {
-    return d;
+  for (let i = 0; ; i++) {
+    try {
+      return JSON.parse(fs.readFileSync(f, "utf8"));
+    } catch (e) {
+      if (i >= 20 || !BUSY.includes(e?.code)) return d;
+      pause(25);
+    }
   }
 };
 const writeJson = (f, data, mode) => {
@@ -645,11 +652,23 @@ const DAEMON_LOG = path.join(HOME, "daemon.log");
 const INBOX = path.join(HOME, "inbox"); // per project: what arrived and no agent took yet
 const LABEL = "com.sharedthink.daemon";
 const inboxFile = (server, slug) => path.join(INBOX, createHash("sha256").update(`${server} ${slug}`).digest("hex").slice(0, 24) + ".json");
-const writeAtomic = (f, data) => {
+const writeAtomic = (f, data, tries = 80) => {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   const tmp = `${f}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
-  fs.renameSync(tmp, f);
+  for (let i = 0; ; i++) {
+    try {
+      return fs.renameSync(tmp, f);
+    } catch (e) {
+      if (i >= tries || !BUSY.includes(e.code)) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {}
+        throw e;
+      }
+      pause(25);
+    }
+  }
 };
 const log = (msg) => console.log(`${new Date().toISOString().slice(0, 19).replace("T", " ")} ${msg}`);
 const duration = (v) => {
@@ -701,9 +720,18 @@ function notify(title, text) {
 // The inbox: what arrived for a project and no agent took yet. The hook and `daemon attach` take everything and empty it.
 function inboxChange(server, slug, change) {
   const f = inboxFile(server, slug);
-  const have = readJson(f, []);
-  const next = change(have).slice(-50);
-  if (JSON.stringify(next) !== JSON.stringify(have)) writeAtomic(f, next);
+  // Another process was replacing the file at that instant (Windows): read it again before writing, so what it wrote stays.
+  for (let i = 0; ; i++) {
+    const have = readJson(f, []);
+    const next = change(have).slice(-50);
+    if (JSON.stringify(next) === JSON.stringify(have)) return;
+    try {
+      return writeAtomic(f, next, 0);
+    } catch (e) {
+      if (i >= 80 || !BUSY.includes(e.code)) throw e;
+      pause(25);
+    }
+  }
 }
 function inboxTake(server, slug) {
   const items = readJson(inboxFile(server, slug), []);
@@ -1038,11 +1066,25 @@ async function attachRun(flags) {
   startDaemon();
   const end = flags.timeout ? Date.now() + duration(flags.timeout) : Infinity;
   const again = `run '${NPX} daemon attach' in the background again to keep receiving.`;
-  for (let i = 0; ; i++) {
-    if (i % 4 === 0) writeAtomic(attachFile(server, slug), { at: Date.now() });
-    const items = inboxTake(server, slug);
-    if (items.length) {
+  // The mark that an agent is attached. Another session on this machine may be writing the same mark: a write that
+  // doesn't get through is no reason to stop listening.
+  const mark = () => {
+    try {
       writeAtomic(attachFile(server, slug), { at: Date.now() });
+    } catch {}
+  };
+  // Files a stopped write left behind.
+  try {
+    for (const n of fs.readdirSync(INBOX)) if (n.endsWith(".tmp") && fs.statSync(path.join(INBOX, n)).mtimeMs < Date.now() - 60_000) fs.rmSync(path.join(INBOX, n), { force: true });
+  } catch {}
+  for (let i = 0; ; i++) {
+    if (i % 4 === 0) mark();
+    let items = [];
+    try {
+      items = inboxTake(server, slug);
+    } catch {} // the next round, half a second later, takes it
+    if (items.length) {
+      mark();
       return console.log(`${arrived(slug, items)}\nHandle it now, then ${again}`);
     }
     if (Date.now() > end) return console.log(`nothing arrived for ${slug}. To keep waiting, ${again}`);

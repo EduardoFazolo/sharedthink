@@ -5,7 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 
 // Bumped when the built-in teammates skill changes (team.ts), so every running daemon syncs and gets it.
-const TEAM_SKILL_REV = "team-6";
+const TEAM_SKILL_REV = "team-7";
 import { sha256 } from "./crypto";
 
 export const DEFAULT_RULES = `How this brain works:
