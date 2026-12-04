@@ -12,7 +12,7 @@ declare const process: { env: Record<string, string | undefined> };
 
 const http = httpRouter();
 
-const VERSION = "0.17.0"; // this server's version: agents get it at connection, the owner sees it in action=machines
+const VERSION = "0.17.1"; // this server's version: agents get it at connection, the owner sees it in action=machines
 // Bumped when a tool gains or loses a field or an action: sessions that started before it are told once.
 const TOOLS_REV = "17";
 const LOGIN_MINUTES = 10;

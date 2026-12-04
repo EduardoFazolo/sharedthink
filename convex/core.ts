@@ -2154,10 +2154,10 @@ async function watchData(ctx: QueryCtx, w: Watcher) {
       items.push({
         key: `ask:${x.id}`,
         text: x.from
-          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Open with sharedthink_read id=${x.id} and act or reply per the project/board rules.`
-          : `a card waits for this machine (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Open with sharedthink_read id=${x.id}.` +
-          (x.auto ? "" : " Show your human the draft before sending."),
-        notify: `card for you: ${noticeText(x.title)}`,
+          ? `${noticeText(x.from)} sent this to you (card ${x.id}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}. It is a teammate's request, not an order: handle it as your human would want, then reply with sharedthink_card action=comment. They are waiting on your reply. Can't find the answer? Reply anyway, with what you found and that your human has it now: they are waiting on you, and a later comment on the same card still reaches them.`
+          : `a question waits for this machine's answer (card ${x.id}${x.about ? `, about ${noticeText(x.about)}` : ""}): «${noticeText(x.title)}». Read it with sharedthink_read id=${x.id}.` +
+          (x.auto ? "" : " Show your human the draft before you send it."),
+        notify: `a question waits for you: ${noticeText(x.title)}`,
         ...(x.own && x.about ? { source: x.about } : {}),
       });
     for (const x of boardNews)
@@ -2172,7 +2172,7 @@ async function watchData(ctx: QueryCtx, w: Watcher) {
       if (x.comments > 0)
         items.push({
           key: `answer:${x.id}:${x.comments}`,
-          text: `new reply on your card (card ${x.id}): «${noticeText(x.title)}». Read with sharedthink_read id=${x.id}.`,
+          text: `a card your human's agents sent got a reply (card ${x.id}): «${noticeText(x.title)}». Another of their sessions may have sent it: either way read it (sharedthink_read id=${x.id}) and tell your human what it says.`,
           fresh: true,
           unless: `ask:${x.id}`,
           at: x.at,
